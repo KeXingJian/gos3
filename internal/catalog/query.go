@@ -313,7 +313,9 @@ func (ix *memoryIndex) candidates(f Filter, tok *pageToken) (string, func(func(*
 			}
 			before := f.Before
 			return "index", func(yield func(*Doc) bool) {
-				for x := ix.timeIx.Seek(start); x.Valid() && bytes.HasPrefix(x.Key(), prefix); x.Next() {
+				x := ix.timeIx.Seek(start)
+				defer x.Release()
+				for ; x.Valid() && bytes.HasPrefix(x.Key(), prefix); x.Next() {
 					d := x.Doc()
 					if !before.IsZero() && !d.ModTime.Before(before) {
 						return
@@ -336,10 +338,18 @@ func (ix *memoryIndex) candidates(f Filter, tok *pageToken) (string, func(func(*
 			return "index", func(yield func(*Doc) bool) {
 				for b := from[0]; b <= to[0] && b <= '4'; b++ {
 					prefix := encodeKeys(f.Bucket, string([]byte{b}))
-					for x := ix.sizeIx.Seek(prefix); x.Valid() && bytes.HasPrefix(x.Key(), prefix); x.Next() {
-						if !yield(x.Doc()) {
-							return
+					x := ix.sizeIx.Seek(prefix)
+					stop := func() bool {
+						defer x.Release()
+						for ; x.Valid() && bytes.HasPrefix(x.Key(), prefix); x.Next() {
+							if !yield(x.Doc()) {
+								return true
+							}
 						}
+						return false
+					}()
+					if stop {
+						return
 					}
 				}
 			}
@@ -364,9 +374,11 @@ func (ix *memoryIndex) candidates(f Filter, tok *pageToken) (string, func(func(*
 	return "full", scanPrimary(ix.primary, start, nil)
 }
 
-func scanPrefix(m *omap, prefix []byte) func(func(*Doc) bool) {
+func scanPrefix(m orderedMap, prefix []byte) func(func(*Doc) bool) {
 	return func(yield func(*Doc) bool) {
-		for x := m.Seek(prefix); x.Valid() && bytes.HasPrefix(x.Key(), prefix); x.Next() {
+		x := m.Seek(prefix)
+		defer x.Release()
+		for ; x.Valid() && bytes.HasPrefix(x.Key(), prefix); x.Next() {
 			if !yield(x.Doc()) {
 				return
 			}
@@ -374,9 +386,11 @@ func scanPrefix(m *omap, prefix []byte) func(func(*Doc) bool) {
 	}
 }
 
-func scanPrimary(m *omap, start, prefix []byte) func(func(*Doc) bool) {
+func scanPrimary(m orderedMap, start, prefix []byte) func(func(*Doc) bool) {
 	return func(yield func(*Doc) bool) {
-		for x := m.Seek(start); x.Valid(); x.Next() {
+		x := m.Seek(start)
+		defer x.Release()
+		for ; x.Valid(); x.Next() {
 			if prefix != nil && !bytes.HasPrefix(x.Key(), prefix) {
 				return
 			}
@@ -437,7 +451,9 @@ func (ix *memoryIndex) stats(opts StatsOptions, gen uint64) (StatsResult, error)
 	}
 	res := StatsResult{Gen: gen, GroupBy: opts.GroupBy}
 	groups := make(map[string]*StatsGroup)
-	for x := ix.primary.Seek(prefix); x.Valid(); x.Next() {
+	x := ix.primary.Seek(prefix)
+	defer x.Release()
+	for ; x.Valid(); x.Next() {
 		if prefix != nil && !bytes.HasPrefix(x.Key(), prefix) {
 			break
 		}

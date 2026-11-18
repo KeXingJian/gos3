@@ -35,11 +35,19 @@ type Config struct {
 	Catalog bool
 	// CatalogDir 索引目录（默认 <主数据目录>/.catalog）
 	CatalogDir string
+	// CatalogEngine 内存有序结构实现："" / "lsm"（默认，跳表）或 "btree"（B+ 树）。
+	CatalogEngine string
 	// CatalogMetaWhitelist 允许建二级索引的 user-meta key（小写、不含 x-amz-meta- 前缀）
 	CatalogMetaWhitelist []string
 	// CatalogTagWhitelist 允许建二级索引的 tag key
 	CatalogTagWhitelist []string
 	CatalogReconcile    time.Duration
+
+	// Metrics 上报到 InfluxDB 的配置（URL 为空 = 禁用上报）
+	MetricsInfluxURL    string
+	MetricsInfluxToken  string
+	MetricsInfluxOrg    string
+	MetricsInfluxBucket string
 }
 
 func Default() Config {
@@ -55,6 +63,10 @@ func Default() Config {
 		ReadHeaderTimeout: 10 * time.Second,
 		ShutdownTimeout:   10 * time.Second,
 		Catalog:           true,
+
+		MetricsInfluxOrg:    envOr("GOS3_INFLUX_ORG", "spring-watch"),
+		MetricsInfluxBucket: envOr("GOS3_INFLUX_BUCKET", "metrics"),
+		MetricsInfluxToken:  envOr("GOS3_INFLUX_TOKEN", "sw-token-2024"),
 	}
 }
 

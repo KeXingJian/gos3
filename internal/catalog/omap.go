@@ -27,7 +27,7 @@ type omap struct {
 	rnd   *rand.Rand
 }
 
-func newOmap() *omap {
+func newOmap() orderedMap {
 	return &omap{
 		head:  &skipNode{next: make([]*skipNode, maxLevel)},
 		level: 1,
@@ -140,9 +140,12 @@ func (it *iter) Key() []byte { return it.x.key }
 // Doc 返回当前节点的值。
 func (it *iter) Doc() *Doc { return it.x.doc }
 
+// Release 释放迭代器资源（跳表无底层资源，空实现）。
+func (it *iter) Release() {}
+
 // Seek 定位到第一个 >= key 的节点，返回迭代器。
 // 典型用法：for it := m.Seek(prefix); it.Valid() && bytes.HasPrefix(it.Key(), prefix); it.Next() { ... }
-func (m *omap) Seek(key []byte) *iter {
+func (m *omap) Seek(key []byte) iterator {
 	x := m.head
 	for i := m.level - 1; i >= 0; i-- {
 		for x.next[i] != nil && bytes.Compare(x.next[i].key, key) < 0 {

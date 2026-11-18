@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kxj/gos3/internal/metrics"
 	"github.com/kxj/gos3/internal/sign"
 	"github.com/kxj/gos3/internal/store"
 )
@@ -184,11 +185,16 @@ func (h *Handler) serveAdminBuckets(w http.ResponseWriter, r *http.Request, rest
 		w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
 		_, _ = io.Copy(w, rc)
 	case http.MethodPut:
+		start := time.Now()
 		info, err := h.Store.PutObject(r.Context(), bucket, object, r.Body, r.ContentLength, objectContentType(r), userMetadata(r))
+		tags := map[string]string{"op": "put_object"}
+		metrics.Observe("gos3_http", tags, time.Since(start))
 		if err != nil {
+			metrics.Add("gos3_http", tags, "errors", 1)
 			h.writeStoreError(w, r, err)
 			return
 		}
+		metrics.Add("gos3_http", tags, "bytes", uint64(info.Size))
 		writeJSONStatus(w, http.StatusOK, map[string]string{"etag": info.ETag, "versionId": info.VersionID})
 	case http.MethodDelete:
 		if _, err := h.Store.DeleteObject(r.Context(), bucket, object, ""); err != nil {

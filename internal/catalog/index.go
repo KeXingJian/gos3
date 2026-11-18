@@ -29,15 +29,17 @@ func (c *IndexConfig) allowTag(k string) bool {
 	return ok
 }
 
-// memoryIndex 是 Catalog 的内存索引：主键 + 5 个二级索引，全部由 omap 实现。
+// memoryIndex 是 Catalog 的内存索引：主键 + 5 个二级索引，全部由 orderedMap 实现。
 // 非并发安全：apply 由单 applier 串行调用（分片内串行）。
+//
+// orderedMap 的工厂在构造时注入：跳表（LSM memtable）或 B+ 树（对照实验）。
 type memoryIndex struct {
-	primary *omap // PK：bucket+NUL+key+NUL+versionID
-	ct      *omap // bucket+NUL+contentType+NUL+key+NUL+versionID
-	timeIx  *omap // bucket+NUL+modTimeNano+NUL+key+NUL+versionID
-	sizeIx  *omap // bucket+NUL+sizeBucket+NUL+key+NUL+versionID
-	tagIx   *omap // 多值：bucket+NUL+k+NUL+v+NUL+key+NUL+versionID
-	metaIx  *omap // 多值：同 tagIx，白名单
+	primary orderedMap // PK：bucket+NUL+key+NUL+versionID
+	ct      orderedMap // bucket+NUL+contentType+NUL+key+NUL+versionID
+	timeIx  orderedMap // bucket+NUL+modTimeNano+NUL+key+NUL+versionID
+	sizeIx  orderedMap // bucket+NUL+sizeBucket+NUL+key+NUL+versionID
+	tagIx   orderedMap // 多值：bucket+NUL+k+NUL+v+NUL+key+NUL+versionID
+	metaIx  orderedMap // 多值：同 tagIx，白名单
 
 	cfg IndexConfig
 
@@ -46,14 +48,20 @@ type memoryIndex struct {
 	appliedSeq uint64
 }
 
+// newMemoryIndex 用默认的跳表实现（LSM memtable）构建索引，供测试与 LSM 引擎使用。
 func newMemoryIndex(cfg IndexConfig) *memoryIndex {
+	return newMemoryIndexWith(cfg, newOmap)
+}
+
+// newMemoryIndexWith 用指定 orderedMap 工厂构建索引（对照实验的注入点）。
+func newMemoryIndexWith(cfg IndexConfig, mk func() orderedMap) *memoryIndex {
 	return &memoryIndex{
-		primary: newOmap(),
-		ct:      newOmap(),
-		timeIx:  newOmap(),
-		sizeIx:  newOmap(),
-		tagIx:   newOmap(),
-		metaIx:  newOmap(),
+		primary: mk(),
+		ct:      mk(),
+		timeIx:  mk(),
+		sizeIx:  mk(),
+		tagIx:   mk(),
+		metaIx:  mk(),
 		cfg:     cfg,
 	}
 }
@@ -94,6 +102,7 @@ func (ix *memoryIndex) promoteLatest(bucket, key string) {
 	prefix := encodeKeys(bucket, key)
 	var latest *Doc
 	it := ix.primary.Seek(prefix)
+	defer it.Release()
 	for it.Valid() && bytes.HasPrefix(it.Key(), prefix) {
 		d := it.Doc()
 		if latest == nil || d.Seq > latest.Seq {
@@ -111,6 +120,7 @@ func (ix *memoryIndex) promoteLatest(bucket, key string) {
 func (ix *memoryIndex) clearLatest(bucket, key, exceptVersionID string) {
 	prefix := encodeKeys(bucket, key)
 	it := ix.primary.Seek(prefix)
+	defer it.Release()
 	for it.Valid() && bytes.HasPrefix(it.Key(), prefix) {
 		d := it.Doc()
 		if d.VersionID != exceptVersionID {

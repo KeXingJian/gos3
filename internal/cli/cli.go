@@ -26,6 +26,7 @@ import (
 	"github.com/kxj/gos3/internal/iam"
 	"github.com/kxj/gos3/internal/iamsync"
 	"github.com/kxj/gos3/internal/lock"
+	"github.com/kxj/gos3/internal/metrics"
 	"github.com/kxj/gos3/internal/server"
 	"github.com/kxj/gos3/internal/store"
 	"github.com/kxj/gos3/internal/telemetry"
@@ -54,6 +55,7 @@ SERVER FLAGS:
   -peers           comma-separated peer gRPC addresses (distributed mode)
   -catalog         enable metadata catalog/index
   -catalog-dir     catalog index directory (default <data-dir>/.catalog)
+  -catalog-engine  catalog ordered-map engine: lsm (skiplist) or btree (B+ tree)
   -catalog-meta-whitelist  comma-separated user-meta keys to index
   -catalog-tag-whitelist   comma-separated tag keys to index
   -catalog-reconcile      full sidecar reconcile interval (default 5m)
@@ -98,6 +100,8 @@ func runServer(args []string) int {
 	fs.DurationVar(&cfg.ScanInterval, "scan-interval", cfg.ScanInterval, "lifecycle scan interval")
 	fs.BoolVar(&cfg.Catalog, "catalog", cfg.Catalog, "enable metadata catalog (index)")
 	fs.StringVar(&cfg.CatalogDir, "catalog-dir", "", "catalog index directory (default <data-dir>/.catalog)")
+	fs.StringVar(&cfg.CatalogEngine, "catalog-engine", "lsm", "catalog ordered-map engine: lsm (skiplist) or btree (B+ tree)")
+	fs.StringVar(&cfg.MetricsInfluxURL, "metrics-influx-url", "", "InfluxDB URL for metrics export (empty = disabled)")
 	fs.DurationVar(&cfg.CatalogReconcile, "catalog-reconcile", 5*time.Minute, "full metadata catalog reconcile interval")
 	// 白名单决定哪些 user-meta / tag 会进二级索引；不配则只索引系统字段。
 	metaWhitelistFlag := fs.String("catalog-meta-whitelist", "", "comma-separated user-meta keys to index (lowercase, without x-amz-meta- prefix)")
@@ -166,22 +170,25 @@ func runServer(args []string) int {
 	st := stack.store
 
 	// 可选：启用元数据索引（Catalog），装饰 store，写路径异步投递索引事件
+	var indexed *catalog.Indexed
 	if cfg.Catalog {
 		catDir := cfg.CatalogDir
 		if catDir == "" {
 			catDir = filepath.Join(cfg.DataDir, ".catalog")
 		}
-		indexed, err := catalog.New(st, catalog.Config{
+		idx, err := catalog.New(st, catalog.Config{
 			Dir:               catDir,
 			Wal:               catalog.WalConfig{Dir: catDir},
 			Index:             catalog.IndexConfig{MetaWhitelist: whitelistSet(cfg.CatalogMetaWhitelist, true), TagWhitelist: whitelistSet(cfg.CatalogTagWhitelist, false)},
 			SnapDocs:          1_000_000,
 			ReconcileInterval: cfg.CatalogReconcile,
+			Engine:            cfg.CatalogEngine,
 		}, logger)
 		if err != nil {
 			logger.Error("[gos3: catalog-init-failed]", "error", err.Error())
 			return 1
 		}
+		indexed = idx
 		defer indexed.Close()
 		st = indexed
 		logger.Info("[gos3: catalog-ready]", "dir", catDir, "docs", indexed.Engine().Status().Docs)
@@ -222,6 +229,33 @@ func runServer(args []string) int {
 	// 监听 Ctrl+C（SIGINT）与 SIGTERM，收到信号后取消 ctx 以触发退出流程
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// 指标上报：把引擎状态（gauge）与请求/引擎延迟（聚合点）周期推送到 InfluxDB。
+	// engine 全局 tag 区分 LSM / B+ 树两轮对照实验。
+	if cfg.MetricsInfluxURL != "" {
+		metrics.SetGlobalTags(map[string]string{"engine": cfg.CatalogEngine})
+		var gauges metrics.GaugeSource
+		if indexed != nil {
+			gauges = func(ts int64) []metrics.Point {
+				st := indexed.Status()
+				return []metrics.Point{{
+					Measurement: "gos3_catalog",
+					Tags:        metrics.GlobalTags(),
+					Fields: []metrics.Field{
+						{Key: "docs", Value: int64(st.Docs)},
+						{Key: "applied_seq", Value: st.AppliedSeq},
+						{Key: "gen", Value: st.Gen},
+						{Key: "dropped", Value: st.Dropped},
+						{Key: "queue_len", Value: int64(st.Queued)},
+						{Key: "queue_cap", Value: int64(st.Capacity)},
+					},
+					Ts: ts,
+				}}
+			}
+		}
+		flusher := metrics.StartFlusher(cfg.MetricsInfluxURL, cfg.MetricsInfluxToken, cfg.MetricsInfluxOrg, cfg.MetricsInfluxBucket, 5*time.Second, gauges, ctx.Done())
+		defer flusher.Stop()
+	}
 
 	// 后台任务：IAM 状态周期对账（单机模式为 nil）
 	if iamSyncer != nil {

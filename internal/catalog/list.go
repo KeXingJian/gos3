@@ -34,7 +34,9 @@ func (ix *memoryIndex) list(bucket string, opts store.ListOptions) store.ListObj
 	seen := map[string]struct{}{}
 
 	// 主键索引按 key 有序，这里只触碰 bucket+prefix 范围内的文档。
-	for x := ix.primary.Seek(prefix); x.Valid(); x.Next() {
+	x := ix.primary.Seek(prefix)
+	defer x.Release()
+	for ; x.Valid(); x.Next() {
 		if !bytes.HasPrefix(x.Key(), prefix) {
 			break
 		}

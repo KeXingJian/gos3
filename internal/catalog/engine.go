@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/kxj/gos3/internal/metrics"
 )
 
 // Config 是 Catalog 引擎的配置。
@@ -17,6 +19,18 @@ type Config struct {
 	Index             IndexConfig   // 建索引策略
 	SnapDocs          int           // 累计 WAL 记录数达到则触发快照（<=0 不自动快照）
 	ReconcileInterval time.Duration // 周期性从共享 sidecar 全量对账（<=0 使用默认间隔）
+
+	// Engine 选择内存有序结构实现（LSM vs B+ 树对照实验的切换开关）。
+	// "" 或 "lsm" = 跳表（默认）；"btree" = tidwall/btree 的 B+ 树。
+	Engine string
+}
+
+// orderedMapFactory 依据 Engine 字段返回内存有序结构的工厂。
+func (c Config) orderedMapFactory() func() orderedMap {
+	if c.Engine == "btree" {
+		return newBtreeMap
+	}
+	return newOmap
 }
 
 // Status 是引擎/装饰器的运行状态摘要。
@@ -116,7 +130,7 @@ func (e *Engine) recover() error {
 			return err
 		}
 		e.wal = wal
-		e.ix = newMemoryIndex(e.cfg.Index)
+		e.ix = newMemoryIndexWith(e.cfg.Index, e.cfg.orderedMapFactory())
 		if err := e.replayWAL(0); err != nil {
 			return e.fullRebuild()
 		}
@@ -134,14 +148,14 @@ func (e *Engine) recover() error {
 
 	var appliedSeq uint64
 	if m.SnapshotFile != "" {
-		ix, snapMaxSeq, err := readSnapshot(filepath.Join(e.dir, m.SnapshotFile), e.cfg.Index)
+		ix, snapMaxSeq, err := readSnapshot(filepath.Join(e.dir, m.SnapshotFile), e.cfg.Index, e.cfg.orderedMapFactory())
 		if err != nil {
 			return e.fullRebuild()
 		}
 		e.ix = ix
 		appliedSeq = snapMaxSeq
 	} else {
-		e.ix = newMemoryIndex(e.cfg.Index)
+		e.ix = newMemoryIndexWith(e.cfg.Index, e.cfg.orderedMapFactory())
 	}
 	if err := e.replayWAL(appliedSeq); err != nil {
 		return e.fullRebuild()
@@ -174,7 +188,7 @@ func (e *Engine) fullRebuild() error {
 	}
 	newGen := e.gen + 1
 
-	ix := newMemoryIndex(e.cfg.Index)
+	ix := newMemoryIndexWith(e.cfg.Index, e.cfg.orderedMapFactory())
 	var maxSeq uint64
 	if err := e.rebuild(func(ev Event) error {
 		maxSeq++
@@ -234,7 +248,11 @@ func (e *Engine) appendLocked(ev Event) error {
 	if err := e.wal.Append(e.seq, ev); err != nil {
 		return err
 	}
+	// 只给内存索引 apply 计时：WAL 写入对两套引擎完全一致（对照实验的噪声），
+	// 计时刻意只包住 ix.apply，隔离出「内存有序结构写」的差异。
+	applyStart := time.Now()
 	e.ix.apply(ev)
+	metrics.Observe("gos3_catalog", map[string]string{"op": "apply"}, time.Since(applyStart))
 	e.walDocs++
 	if e.cfg.SnapDocs > 0 && e.walDocs >= e.cfg.SnapDocs {
 		return e.snapshotLocked()
@@ -306,7 +324,13 @@ func (e *Engine) Status() Status {
 func (e *Engine) Search(f Filter) (SearchResult, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.ix.search(f, e.gen)
+	start := time.Now()
+	res, err := e.ix.search(f, e.gen)
+	tags := map[string]string{"op": "search", "scan_mode": res.Scan}
+	metrics.Observe("gos3_catalog", tags, time.Since(start))
+	metrics.Add("gos3_catalog", tags, "scanned", uint64(res.Scanned))
+	metrics.Add("gos3_catalog", tags, "returned", uint64(len(res.Docs)))
+	return res, err
 }
 
 // Stats 在只读锁内执行一次聚合查询。

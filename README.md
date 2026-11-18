@@ -3,7 +3,7 @@
 一个用 Go 编写的**最小化、S3 兼容对象存储服务**，定位相当于"迷你版 MinIO"，用于学习 Go 语言与对象存储系统设计。
 
 - 模块名：`github.com/kxj/gos3`
-- Go 版本：`1.24`
+- Go 版本：`1.26`
 - 入口：`main.go` → `internal/cli.Main`
 
 ## 特性

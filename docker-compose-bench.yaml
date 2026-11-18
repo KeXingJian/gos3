@@ -1,0 +1,170 @@
+# LSM vs B+ 树对照实验编排。
+#
+# 设计要点：
+#   - 两个 Go 服务 gos3-lsm / gos3-btree 分别用不同 profile（lsm / btree），
+#     由 scripts/run-bench-docker.sh 顺序「先起一个测完再起另一个」，避免压测资源竞争。
+#   - 每个引擎写入各自独立的 InfluxDB bucket（metrics_lsm / metrics_btree），
+#     由 scripts/influx/init-buckets.sh 在 InfluxDB 初始化时创建。
+#   - bench-lsm / bench-btree 是一次性负载生成器（bench target），用 docker compose run 执行。
+#
+# 用法：./scripts/run-bench-docker.sh
+services:
+  influxdb:
+    image: influxdb:2.7
+    container_name: gos3-bench-influxdb
+    ports:
+      - "8086:8086"
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: admin
+      DOCKER_INFLUXDB_INIT_PASSWORD: admin123456
+      DOCKER_INFLUXDB_INIT_ORG: spring-watch
+      DOCKER_INFLUXDB_INIT_BUCKET: metrics
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: sw-token-2024
+    volumes:
+      - influxdb-bench-data:/var/lib/influxdb2
+      - ./scripts/influx/init-buckets.sh:/docker-entrypoint-initdb.d/init-buckets.sh:ro
+    healthcheck:
+      test: ["CMD", "influx", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  gos3-lsm:
+    build:
+      context: .
+      target: runtime
+    image: gos3:bench
+    profiles: ["lsm"]
+    command:
+      - server
+      - -catalog
+      - -catalog-engine
+      - lsm
+      - -address
+      - ":9000"
+      - -metrics-influx-url
+      - "http://influxdb:8086"
+      - /data
+    environment:
+      GOS3_ROOT_USER: minioadmin
+      GOS3_ROOT_PASSWORD: minioadmin
+      GOS3_INFLUX_ORG: spring-watch
+      GOS3_INFLUX_BUCKET: metrics_lsm
+      GOS3_INFLUX_TOKEN: sw-token-2024
+    depends_on:
+      influxdb:
+        condition: service_healthy
+    volumes:
+      - bench-lsm-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/healthz"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+      start_period: 3s
+
+  gos3-btree:
+    build:
+      context: .
+      target: runtime
+    image: gos3:bench
+    profiles: ["btree"]
+    command:
+      - server
+      - -catalog
+      - -catalog-engine
+      - btree
+      - -address
+      - ":9000"
+      - -metrics-influx-url
+      - "http://influxdb:8086"
+      - /data
+    environment:
+      GOS3_ROOT_USER: minioadmin
+      GOS3_ROOT_PASSWORD: minioadmin
+      GOS3_INFLUX_ORG: spring-watch
+      GOS3_INFLUX_BUCKET: metrics_btree
+      GOS3_INFLUX_TOKEN: sw-token-2024
+    depends_on:
+      influxdb:
+        condition: service_healthy
+    volumes:
+      - bench-btree-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/healthz"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+      start_period: 3s
+
+  bench-lsm:
+    build:
+      context: .
+      target: bench
+    image: gos3-bench:local
+    profiles: ["lsm"]
+    command:
+      - -engine
+      - lsm
+      - -endpoint
+      - http://gos3-lsm:9000
+      - -influx-url
+      - http://influxdb:8086
+      - -influx-bucket
+      - metrics_lsm
+      - -bucket
+      - ${BENCH_BUCKET:-bench}
+      - -count
+      - "${BENCH_COUNT:-50000}"
+      - -concurrency
+      - "${BENCH_CONCURRENCY:-16}"
+      - -duration
+      - "${BENCH_DURATION:-30s}"
+      - -min-size
+      - "${BENCH_MIN_SIZE:-1024}"
+      - -max-size
+      - "${BENCH_MAX_SIZE:-65536}"
+      - -phase
+      - "${BENCH_PHASE:-seed,put,query}"
+    depends_on:
+      gos3-lsm:
+        condition: service_healthy
+
+  bench-btree:
+    build:
+      context: .
+      target: bench
+    image: gos3-bench:local
+    profiles: ["btree"]
+    command:
+      - -engine
+      - btree
+      - -endpoint
+      - http://gos3-btree:9000
+      - -influx-url
+      - http://influxdb:8086
+      - -influx-bucket
+      - metrics_btree
+      - -bucket
+      - ${BENCH_BUCKET:-bench}
+      - -count
+      - "${BENCH_COUNT:-50000}"
+      - -concurrency
+      - "${BENCH_CONCURRENCY:-16}"
+      - -duration
+      - "${BENCH_DURATION:-30s}"
+      - -min-size
+      - "${BENCH_MIN_SIZE:-1024}"
+      - -max-size
+      - "${BENCH_MAX_SIZE:-65536}"
+      - -phase
+      - "${BENCH_PHASE:-seed,put,query}"
+    depends_on:
+      gos3-btree:
+        condition: service_healthy
+
+volumes:
+  influxdb-bench-data:
+  bench-lsm-data:
+  bench-btree-data:

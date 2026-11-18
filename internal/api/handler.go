@@ -18,6 +18,7 @@ import (
 	"github.com/kxj/gos3/internal/health"
 	"github.com/kxj/gos3/internal/iam"
 	"github.com/kxj/gos3/internal/lifecycle"
+	"github.com/kxj/gos3/internal/metrics"
 	"github.com/kxj/gos3/internal/store"
 )
 
@@ -273,11 +274,16 @@ func (h *Handler) ListObjects(w http.ResponseWriter, r *http.Request, bucket str
 // 权限：s3:PutObject
 // 响应：200，ETag 头；开启版本控制时带 x-amz-version-id
 func (h *Handler) PutObject(w http.ResponseWriter, r *http.Request, bucket, object string) {
+	start := time.Now()
 	info, err := h.Store.PutObject(r.Context(), bucket, object, r.Body, r.ContentLength, objectContentType(r), userMetadata(r))
+	tags := map[string]string{"op": "put_object"}
+	metrics.Observe("gos3_http", tags, time.Since(start))
 	if err != nil {
+		metrics.Add("gos3_http", tags, "errors", 1)
 		h.writeStoreError(w, r, err)
 		return
 	}
+	metrics.Add("gos3_http", tags, "bytes", uint64(info.Size))
 	w.Header().Set("ETag", quoteETag(info.ETag))
 	if info.VersionID != "" {
 		w.Header().Set("x-amz-version-id", info.VersionID)

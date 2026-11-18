@@ -16,6 +16,7 @@ func snapshotPath(dir string, gen uint64) string {
 func writeSnapshotAtomic(dir string, gen uint64, ix *memoryIndex) (docs int, maxSeq uint64, err error) {
 	var buf []byte
 	it := ix.primary.Seek(nil)
+	defer it.Release()
 	for it.Valid() {
 		buf = appendSnapRecord(buf, it.Doc().Seq, it.Doc())
 		docs++
@@ -48,7 +49,8 @@ func writeSnapshotAtomic(dir string, gen uint64, ix *memoryIndex) (docs int, max
 }
 
 // readSnapshot 读取快照文件，重建内存索引。返回索引与快照的 maxSeq。
-func readSnapshot(path string, cfg IndexConfig) (*memoryIndex, uint64, error) {
+// mk 提供 orderedMap 工厂，使快照恢复与运行期使用同一内存有序结构实现。
+func readSnapshot(path string, cfg IndexConfig, mk func() orderedMap) (*memoryIndex, uint64, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, 0, err
@@ -57,7 +59,7 @@ func readSnapshot(path string, cfg IndexConfig) (*memoryIndex, uint64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	ix := newMemoryIndex(cfg)
+	ix := newMemoryIndexWith(cfg, mk)
 	var count uint64
 	rest := records
 	for len(rest) > 0 {

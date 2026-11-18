@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/kxj/gos3/internal/catalog"
+	"github.com/kxj/gos3/internal/metrics"
 )
 
 // adminCatalog 处理 /gos3/admin/catalog/*。
@@ -38,8 +39,12 @@ func (h *Handler) adminCatalog(w http.ResponseWriter, r *http.Request) {
 			writeCatalogError(w, err)
 			return
 		}
+		start := time.Now()
 		res, err := h.Catalog.Search(f)
+		tags := map[string]string{"op": "catalog_search"}
+		metrics.Observe("gos3_http", tags, time.Since(start))
 		if err != nil {
+			metrics.Add("gos3_http", tags, "errors", 1)
 			writeCatalogError(w, err)
 			return
 		}
@@ -57,8 +62,12 @@ func (h *Handler) adminCatalog(w http.ResponseWriter, r *http.Request) {
 			writeCatalogError(w, err)
 			return
 		}
+		start := time.Now()
 		res, err := h.Catalog.Stats(opts)
+		tags := map[string]string{"op": "catalog_stats"}
+		metrics.Observe("gos3_http", tags, time.Since(start))
 		if err != nil {
+			metrics.Add("gos3_http", tags, "errors", 1)
 			writeCatalogError(w, err)
 			return
 		}
@@ -101,9 +110,13 @@ func (h *Handler) adminCatalog(w http.ResponseWriter, r *http.Request) {
 		var docs []catalog.Doc
 		var gen uint64
 		var scan string
+		sqlTags := map[string]string{"op": "catalog_sql"}
+		sqlStart := time.Now()
 		for _, f := range filters {
 			res, err := h.Catalog.Search(f)
 			if err != nil {
+				metrics.Observe("gos3_http", sqlTags, time.Since(sqlStart))
+				metrics.Add("gos3_http", sqlTags, "errors", 1)
 				writeCatalogError(w, err)
 				return
 			}
@@ -117,6 +130,7 @@ func (h *Handler) adminCatalog(w http.ResponseWriter, r *http.Request) {
 				docs = append(docs, d)
 			}
 		}
+		metrics.Observe("gos3_http", sqlTags, time.Since(sqlStart))
 		sort.Slice(docs, func(i, j int) bool {
 			if docs[i].Bucket != docs[j].Bucket {
 				return docs[i].Bucket < docs[j].Bucket

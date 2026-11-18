@@ -1,4 +1,4 @@
-FROM golang:1.24-alpine AS builder
+FROM golang:1.26-alpine AS builder
 ENV GOPROXY=https://goproxy.cn|https://proxy.golang.org|direct
 ENV GOSUMDB=off
 WORKDIR /src
@@ -35,3 +35,11 @@ COPY --from=minio/mc:latest /usr/bin/mc /usr/local/bin/mc
 COPY scripts/verify.sh /usr/local/bin/verify.sh
 RUN chmod +x /usr/local/bin/verify.sh
 ENTRYPOINT ["/usr/local/bin/verify.sh"]
+
+# bench 压测负载生成器（LSM vs B+ 树对照实验用），复用 builder 的依赖与源码。
+FROM builder AS bench-build
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/bench ./cmd/bench
+
+FROM alpine:3.20 AS bench
+COPY --from=bench-build /out/bench /usr/local/bin/bench
+ENTRYPOINT ["bench"]

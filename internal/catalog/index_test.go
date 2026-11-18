@@ -98,7 +98,7 @@ func TestApplyDelete(t *testing.T) {
 	ix.apply(Event{Op: OpPut, Doc: d})
 	ix.apply(Event{Op: OpDel, Doc: mkDoc("b", "k", "v1", 2)})
 
-	for name, m := range map[string]*omap{"primary": ix.primary, "ct": ix.ct, "time": ix.timeIx, "size": ix.sizeIx, "tag": ix.tagIx, "meta": ix.metaIx} {
+	for name, m := range map[string]orderedMap{"primary": ix.primary, "ct": ix.ct, "time": ix.timeIx, "size": ix.sizeIx, "tag": ix.tagIx, "meta": ix.metaIx} {
 		if m.Len() != 0 {
 			t.Fatalf("%s index len = %d after delete, want 0", name, m.Len())
 		}

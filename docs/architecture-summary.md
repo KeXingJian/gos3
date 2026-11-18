@@ -7,7 +7,7 @@
 Reed-Solomon 纠删码、gRPC 分布式集群、IAM 鉴权、生命周期过期、OpenTelemetry 链路追踪。
 
 - 模块名：`github.com/kxj/gos3`
-- Go 版本：`1.24`（保持不动）
+- Go 版本：`1.26`（引入 tidwall/btree/v2 后由 go get 自动从 1.24 升级）
 - 入口：`main.go` -> `internal/cli.Main`
 
 ## 2. 整体分层架构

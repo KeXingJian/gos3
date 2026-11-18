@@ -46,7 +46,7 @@ verify-dist:
 	docker compose -f docker-compose.dist.yml down -v
 
 proto:
-	docker run --rm -v $(PWD):/work -w /work -e GOSUMDB=off -e GOFLAGS=-mod=mod -e GOPROXY=https://goproxy.cn,direct golang:1.24-alpine sh -c '\
+	docker run --rm -v $(PWD):/work -w /work -e GOSUMDB=off -e GOFLAGS=-mod=mod -e GOPROXY=https://goproxy.cn,direct golang:1.26-alpine sh -c '\
 		apk add --no-cache protobuf protobuf-dev >/dev/null 2>&1 && \
 		go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.5 && \
 		go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1 && \
