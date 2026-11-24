@@ -4,3 +4,7 @@
 *.out
 .node1-data
 .node2-data
+.bench-data
+bench-results-local
+bench-results
+/bin

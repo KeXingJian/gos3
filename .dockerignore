@@ -12,3 +12,7 @@ data
 Dockerfile
 docker-compose.yml
 docs
+.bench-data
+bench-results-local
+bench-results
+bin

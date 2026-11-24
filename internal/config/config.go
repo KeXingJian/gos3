@@ -42,12 +42,16 @@ type Config struct {
 	// CatalogTagWhitelist 允许建二级索引的 tag key
 	CatalogTagWhitelist []string
 	CatalogReconcile    time.Duration
+	// CatalogSnapDocs 是快照触发阈值（自上次快照以来的 WAL 记录数）。
+	CatalogSnapDocs int
 
 	// Metrics 上报到 InfluxDB 的配置（URL 为空 = 禁用上报）
 	MetricsInfluxURL    string
 	MetricsInfluxToken  string
 	MetricsInfluxOrg    string
 	MetricsInfluxBucket string
+	// MetricsRound 是打进所有指标点的轮次标签（对照实验区分同一引擎的多轮）。
+	MetricsRound string
 }
 
 func Default() Config {

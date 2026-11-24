@@ -105,6 +105,12 @@ func (f *Flusher) FlushOnce() error {
 	if f.gauges != nil {
 		pts = append(pts, f.gauges(time.Now().UnixMilli())...)
 	}
+	return f.FlushPoints(pts)
+}
+
+// FlushPoints 推送一批已采集的点（调用方自己取快照时用，避免 Snapshot 被调用两次
+// 而把同一批指标清零/重复上报）。
+func (f *Flusher) FlushPoints(pts []Point) error {
 	if len(pts) == 0 {
 		return nil
 	}

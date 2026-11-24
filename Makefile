@@ -1,11 +1,14 @@
 BINARY   := gos3
+# GO 可覆盖：在 WSL 里调 Windows 版 Go 时用 GO=/mnt/d/.jdks/go1.27.1/bin/go.exe make bench-unit
+GO       ?= go
 VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT   ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILDTIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 PKG      := github.com/kxj/gos3/internal/version
 LDFLAGS  := -X $(PKG).Version=$(VERSION) -X $(PKG).Commit=$(COMMIT) -X $(PKG).BuildTime=$(BUILDTIME)
 
-.PHONY: all build test fmt vet tidy run clean verify-docker verify-dist proto
+.PHONY: all build test fmt vet tidy run clean verify-docker verify-dist proto \
+        bench bench-unit bench-docker
 
 all: build
 
@@ -26,6 +29,19 @@ tidy:
 
 run: build
 	./$(BINARY) server /tmp/gos3-data
+
+# 进程内微基准（对照实验的主证据：同进程、纳秒分辨率、可跑 benchstat）
+bench-unit:
+	$(GO) test ./internal/catalog -run '^$$' \
+		-bench 'BenchmarkOrderedMap|BenchmarkIndex' -benchmem -count=10 | tee bench.txt
+	@echo "对比两实现用 benchstat（可临时装：go run golang.org/x/perf/cmd/benchstat@latest bench.txt）"
+
+# docker 端到端对照实验（多轮 ABBA 交替，结果落盘 bench-results/）
+bench:                     # 本地进程版，快速迭代
+	./scripts/run-bench.sh
+
+bench-docker:              # 容器版，正式数据
+	./scripts/run-bench-docker.sh
 
 verify-docker:
 	docker compose down -v

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -42,6 +43,16 @@ type Status struct {
 	Queued     int    `json:"queued"`
 	Capacity   int    `json:"capacity"`
 	State      string `json:"state"`
+	// 以下字段服务对照实验的「等价性校验 + 空间占用」维度。
+	// 注意：两套引擎共用同一份 WAL/快照代码，所以 diskBytes 由文档数与编码格式决定，
+	// 与有序表实现无关——它的用途是**确认两轮数据规模可比**，而不是证明结构优劣。
+	DiskBytes   int64  `json:"diskBytes"`   // 索引目录（WAL + 快照 + MANIFEST）总字节
+	SnapBytes   int64  `json:"snapBytes"`   // 当前快照文件字节
+	Snapshots   uint64 `json:"snapshots"`   // 快照轮转次数
+	HeapBytes   uint64 `json:"heapBytes"`   // 采样到的堆内存（runtime.MemStats.HeapAlloc）
+	Engine      string `json:"engine"`      // lsm（跳表）/ btree（B+ 树）
+	PendingWal  int    `json:"pendingWal"`  // 尚未 fsync 的 WAL 记录数
+	SinceSnapUp int    `json:"sinceSnapUp"` // 距上次快照积累的 WAL 记录数
 }
 
 // RebuildFunc 是全量重建的数据源：从 sidecar 元数据逐个 emit 事件。
@@ -57,7 +68,9 @@ type Engine struct {
 	gen     uint64
 	seq     uint64 // 下一个要分配的 seq（= 已 apply 的最大 seq）
 	rebuild RebuildFunc
-	walDocs int // 自上次快照以来的 WAL 记录数
+	walDocs int    // 自上次快照以来的 WAL 记录数
+	engine  string // lsm | btree，仅用于状态展示与指标 tag 一致性
+	snaps   uint64 // 快照轮转次数（只增计数，供对照实验看轮转是否真的跑到）
 
 	// mu 保护 ix/gen/seq/wal：写路径（Append/Rebuild）拿写锁，查询/Status 拿读锁。
 	mu sync.RWMutex
@@ -77,11 +90,16 @@ func NewEngine(cfg Config, rebuild RebuildFunc) (*Engine, error) {
 	if err := os.MkdirAll(cfg.Dir, 0o755); err != nil {
 		return nil, err
 	}
+	engine := cfg.Engine
+	if engine == "" {
+		engine = "lsm"
+	}
 	e := &Engine{
 		dir:       cfg.Dir,
 		cfg:       cfg,
 		gen:       cfg.Gen,
 		rebuild:   rebuild,
+		engine:    engine,
 		syncEvery: cfg.Wal.withDefaults().SyncTimeout,
 		stopSync:  make(chan struct{}),
 		syncDone:  make(chan struct{}),
@@ -289,6 +307,7 @@ func (e *Engine) snapshotLocked() error {
 		return err
 	}
 	e.walDocs = 0
+	e.snaps++
 	return nil
 }
 
@@ -313,11 +332,53 @@ func (e *Engine) Rebuild() error {
 // 调用方不能在无锁状态下访问；线上查询请走 Search/Stats。
 func (e *Engine) View() *memoryIndex { return e.ix }
 
-// Status 返回运行状态摘要。
+// Status 返回运行状态摘要（含写放大 / 空间占用字段，供对照实验采集）。
 func (e *Engine) Status() Status {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return Status{Docs: e.ix.Len(), AppliedSeq: e.ix.appliedSeq, Gen: e.gen, State: "ready"}
+	diskBytes, snapBytes := indexDirUsage(e.dir, e.gen)
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	pending := 0
+	if e.wal != nil {
+		pending = e.wal.Pending()
+	}
+	return Status{
+		Docs:        e.ix.Len(),
+		AppliedSeq:  e.ix.appliedSeq,
+		Gen:         e.gen,
+		State:       "ready",
+		DiskBytes:   diskBytes,
+		SnapBytes:   snapBytes,
+		Snapshots:   e.snaps,
+		HeapBytes:   mem.HeapAlloc,
+		Engine:      e.engine,
+		PendingWal:  pending,
+		SinceSnapUp: e.walDocs,
+	}
+}
+
+// indexDirUsage 统计索引目录（WAL 段 + 快照 + MANIFEST）的总字节与当前快照字节。
+func indexDirUsage(dir string, gen uint64) (total, snapBytes int64) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0
+	}
+	snapName := fmt.Sprintf("snap-%d.sst", gen)
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil {
+			continue
+		}
+		total += info.Size()
+		if ent.Name() == snapName {
+			snapBytes = info.Size()
+		}
+	}
+	return total, snapBytes
 }
 
 // Search 在只读锁内执行一次元数据查询。

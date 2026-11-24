@@ -59,6 +59,12 @@ SERVER FLAGS:
   -catalog-meta-whitelist  comma-separated user-meta keys to index
   -catalog-tag-whitelist   comma-separated tag keys to index
   -catalog-reconcile      full sidecar reconcile interval (default 5m)
+  -catalog-snap-docs      snapshot trigger: WAL records since last snapshot (default 1000000)
+  -metrics-influx-url     InfluxDB URL for metrics export (empty = disabled)
+  -metrics-influx-org     InfluxDB org (env GOS3_INFLUX_ORG)
+  -metrics-influx-bucket  InfluxDB bucket (env GOS3_INFLUX_BUCKET)
+  -metrics-influx-token   InfluxDB token (env GOS3_INFLUX_TOKEN)
+  -metrics-round          metrics round label for A/B experiments (env GOS3_ROUND)
 `
 
 func Main(args []string) int {
@@ -102,7 +108,20 @@ func runServer(args []string) int {
 	fs.StringVar(&cfg.CatalogDir, "catalog-dir", "", "catalog index directory (default <data-dir>/.catalog)")
 	fs.StringVar(&cfg.CatalogEngine, "catalog-engine", "lsm", "catalog ordered-map engine: lsm (skiplist) or btree (B+ tree)")
 	fs.StringVar(&cfg.MetricsInfluxURL, "metrics-influx-url", "", "InfluxDB URL for metrics export (empty = disabled)")
+	// org/bucket/token 原本只走环境变量；但从 WSL 启动 Windows 二进制时环境变量
+	// 不会自动透传（需要 WSLENV），导致对照实验的指标静默写进默认 bucket。
+	// 补上显式 flag，让「写哪个桶」由命令行决定，跨环境可复现。
+	fs.StringVar(&cfg.MetricsInfluxOrg, "metrics-influx-org", cfg.MetricsInfluxOrg, "InfluxDB org")
+	fs.StringVar(&cfg.MetricsInfluxBucket, "metrics-influx-bucket", cfg.MetricsInfluxBucket, "InfluxDB bucket")
+	fs.StringVar(&cfg.MetricsInfluxToken, "metrics-influx-token", cfg.MetricsInfluxToken, "InfluxDB token")
+	// round 标签：对照实验用它把「同一引擎的第几轮」区分开。环境变量 GOS3_ROUND
+	// 在某些启动方式下不透传（例如从 WSL 直接起 Windows 二进制），所以再给一个
+	// 显式 flag；两者同时存在时以 flag 为准。
+	fs.StringVar(&cfg.MetricsRound, "metrics-round", "", "metrics round label (e.g. r1); overrides GOS3_ROUND")
 	fs.DurationVar(&cfg.CatalogReconcile, "catalog-reconcile", 5*time.Minute, "full metadata catalog reconcile interval")
+	// 快照触发阈值：默认 100 万条（生产几乎不触发）；对照实验要把它调小，
+	// 好让「快照轮转 + WAL 截断 + 重启恢复」这条 LSM 关键路径真正被跑到。
+	fs.IntVar(&cfg.CatalogSnapDocs, "catalog-snap-docs", 1_000_000, "catalog snapshot trigger: WAL records since last snapshot")
 	// 白名单决定哪些 user-meta / tag 会进二级索引；不配则只索引系统字段。
 	metaWhitelistFlag := fs.String("catalog-meta-whitelist", "", "comma-separated user-meta keys to index (lowercase, without x-amz-meta- prefix)")
 	tagWhitelistFlag := fs.String("catalog-tag-whitelist", "", "comma-separated tag keys to index")
@@ -180,7 +199,7 @@ func runServer(args []string) int {
 			Dir:               catDir,
 			Wal:               catalog.WalConfig{Dir: catDir},
 			Index:             catalog.IndexConfig{MetaWhitelist: whitelistSet(cfg.CatalogMetaWhitelist, true), TagWhitelist: whitelistSet(cfg.CatalogTagWhitelist, false)},
-			SnapDocs:          1_000_000,
+			SnapDocs:          cfg.CatalogSnapDocs,
 			ReconcileInterval: cfg.CatalogReconcile,
 			Engine:            cfg.CatalogEngine,
 		}, logger)
@@ -233,7 +252,16 @@ func runServer(args []string) int {
 	// 指标上报：把引擎状态（gauge）与请求/引擎延迟（聚合点）周期推送到 InfluxDB。
 	// engine 全局 tag 区分 LSM / B+ 树两轮对照实验。
 	if cfg.MetricsInfluxURL != "" {
-		metrics.SetGlobalTags(map[string]string{"engine": cfg.CatalogEngine})
+		// round 由编排脚本注入（flag 或 GOS3_ROUND），让同一引擎的多轮数据可分组统计。
+		globalTags := map[string]string{"engine": cfg.CatalogEngine}
+		round := cfg.MetricsRound
+		if round == "" {
+			round = os.Getenv("GOS3_ROUND")
+		}
+		if round != "" {
+			globalTags["round"] = round
+		}
+		metrics.SetGlobalTags(globalTags)
 		var gauges metrics.GaugeSource
 		if indexed != nil {
 			gauges = func(ts int64) []metrics.Point {
@@ -248,12 +276,26 @@ func runServer(args []string) int {
 						{Key: "dropped", Value: st.Dropped},
 						{Key: "queue_len", Value: int64(st.Queued)},
 						{Key: "queue_cap", Value: int64(st.Capacity)},
+						// 对照实验的空间维度：两套引擎共用持久化代码，
+						// disk_bytes 主要由文档数决定，用于校验两轮规模可比；
+						// heap_bytes 才反映有序结构本身的内存开销。
+						{Key: "disk_bytes", Value: st.DiskBytes},
+						{Key: "snap_bytes", Value: st.SnapBytes},
+						{Key: "snapshots", Value: st.Snapshots},
+						{Key: "heap_bytes", Value: st.HeapBytes},
+						{Key: "pending_wal", Value: int64(st.PendingWal)},
+						{Key: "since_snap", Value: int64(st.SinceSnapUp)},
 					},
 					Ts: ts,
 				}}
 			}
 		}
 		flusher := metrics.StartFlusher(cfg.MetricsInfluxURL, cfg.MetricsInfluxToken, cfg.MetricsInfluxOrg, cfg.MetricsInfluxBucket, 5*time.Second, gauges, ctx.Done())
+		// 指标上报失败必须留痕：改造前 Logf 为 nil，写失败完全静默，
+		// 导致「实验跑了但库里没数据」这种问题只能靠人工发现。
+		flusher.Logf = func(format string, args ...any) {
+			logger.Warn("[gos3: metrics-flush-failed]", "detail", fmt.Sprintf(format, args...))
+		}
 		defer flusher.Stop()
 	}
 

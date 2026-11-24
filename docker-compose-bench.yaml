@@ -1,13 +1,23 @@
-# LSM vs B+ 树对照实验编排。
+# LSM vs B+ 树对照实验编排（docker compose）。
 #
-# 设计要点：
-#   - 两个 Go 服务 gos3-lsm / gos3-btree 分别用不同 profile（lsm / btree），
-#     由 scripts/run-bench-docker.sh 顺序「先起一个测完再起另一个」，避免压测资源竞争。
-#   - 每个引擎写入各自独立的 InfluxDB bucket（metrics_lsm / metrics_btree），
-#     由 scripts/influx/init-buckets.sh 在 InfluxDB 初始化时创建。
-#   - bench-lsm / bench-btree 是一次性负载生成器（bench target），用 docker compose run 执行。
+# 改造要点（针对原编排的五个可归因性缺陷）：
+#   1) 资源隔离：server 与 bench 都限制 CPU / 内存，InfluxDB 独立限额，
+#      避免压测端与 InfluxDB 抢同一批核、把「引擎差异」和「资源竞争」混在一起。
+#   2) 冷启动幂等：每轮脚本先 docker compose down -v 清卷再起，杜绝上一轮
+#      6.8 万条 docs 残留导致的初始状态不一致。
+#   3) 多轮交替：轮次顺序由 scripts/run-bench-docker.sh 控制（ABBA），
+#      每轮用 GOS3_ROUND 打标，便于区分「引擎效应」与「顺序/漂移效应」。
+#   4) 快照路径可触发：-catalog-snap-docs 默认 20000，使「快照轮转 + WAL 截断」
+#      在 5 万条 seed 期间真正跑到（原配置 100 万条，永远不触发）。
+#   5) 负载覆盖：BENCH_PHASE 默认 seed,put,query,delete，新增 pointget / negative
+#      两类对有序结构敏感的查询，并按 qtype 分组计时。
 #
-# 用法：./scripts/run-bench-docker.sh
+# 用法：./scripts/run-bench-docker.sh   （推荐，内含多轮交替 + 统计汇总）
+#
+# 固定 project name，保证卷名可预测（gos3-bench_bench-<engine>-data），
+# 脚本每轮只删「本引擎的数据卷」，不会误删 InfluxDB 的指标卷。
+name: gos3-bench
+
 services:
   influxdb:
     image: influxdb:2.7
@@ -21,9 +31,17 @@ services:
       DOCKER_INFLUXDB_INIT_ORG: spring-watch
       DOCKER_INFLUXDB_INIT_BUCKET: metrics
       DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: sw-token-2024
+      # 限制 GC 与内存，避免 InfluxDB 自身抖动污染两轮对比。
+      GOMEMLIMIT: 256MiB
+      GOGC: 50
     volumes:
       - influxdb-bench-data:/var/lib/influxdb2
       - ./scripts/influx/init-buckets.sh:/docker-entrypoint-initdb.d/init-buckets.sh:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "${INFLUX_CPUS:-1.0}"
+          memory: 512M
     healthcheck:
       test: ["CMD", "influx", "ping"]
       interval: 5s
@@ -41,10 +59,14 @@ services:
       - -catalog
       - -catalog-engine
       - lsm
+      - -catalog-snap-docs
+      - "${BENCH_SNAP_DOCS:-20000}"
       - -address
       - ":9000"
       - -metrics-influx-url
       - "http://influxdb:8086"
+      - -metrics-round
+      - "${BENCH_ROUND:-r1}"
       - /data
     environment:
       GOS3_ROOT_USER: minioadmin
@@ -52,11 +74,17 @@ services:
       GOS3_INFLUX_ORG: spring-watch
       GOS3_INFLUX_BUCKET: metrics_lsm
       GOS3_INFLUX_TOKEN: sw-token-2024
+      GOS3_ROUND: "${BENCH_ROUND:-r1}"
     depends_on:
       influxdb:
         condition: service_healthy
     volumes:
       - bench-lsm-data:/data
+    deploy:
+      resources:
+        limits:
+          cpus: "${SERVER_CPUS:-4.0}"
+          memory: 2G
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/healthz"]
       interval: 2s
@@ -75,10 +103,14 @@ services:
       - -catalog
       - -catalog-engine
       - btree
+      - -catalog-snap-docs
+      - "${BENCH_SNAP_DOCS:-20000}"
       - -address
       - ":9000"
       - -metrics-influx-url
       - "http://influxdb:8086"
+      - -metrics-round
+      - "${BENCH_ROUND:-r1}"
       - /data
     environment:
       GOS3_ROOT_USER: minioadmin
@@ -86,11 +118,17 @@ services:
       GOS3_INFLUX_ORG: spring-watch
       GOS3_INFLUX_BUCKET: metrics_btree
       GOS3_INFLUX_TOKEN: sw-token-2024
+      GOS3_ROUND: "${BENCH_ROUND:-r1}"
     depends_on:
       influxdb:
         condition: service_healthy
     volumes:
       - bench-btree-data:/data
+    deploy:
+      resources:
+        limits:
+          cpus: "${SERVER_CPUS:-4.0}"
+          memory: 2G
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/healthz"]
       interval: 2s
@@ -104,9 +142,17 @@ services:
       target: bench
     image: gos3-bench:local
     profiles: ["lsm"]
+    # 压测端也限额：否则它会和 server 抢核，端到端延迟里混入客户端排队时间。
+    deploy:
+      resources:
+        limits:
+          cpus: "${BENCH_CPUS:-2.0}"
+          memory: 1G
     command:
       - -engine
       - lsm
+      - -round
+      - "${BENCH_ROUND:-r1}"
       - -endpoint
       - http://gos3-lsm:9000
       - -influx-url
@@ -126,7 +172,7 @@ services:
       - -max-size
       - "${BENCH_MAX_SIZE:-65536}"
       - -phase
-      - "${BENCH_PHASE:-seed,put,query}"
+      - "${BENCH_PHASE:-seed,put,query,delete}"
     depends_on:
       gos3-lsm:
         condition: service_healthy
@@ -137,9 +183,16 @@ services:
       target: bench
     image: gos3-bench:local
     profiles: ["btree"]
+    deploy:
+      resources:
+        limits:
+          cpus: "${BENCH_CPUS:-2.0}"
+          memory: 1G
     command:
       - -engine
       - btree
+      - -round
+      - "${BENCH_ROUND:-r1}"
       - -endpoint
       - http://gos3-btree:9000
       - -influx-url
@@ -159,7 +212,7 @@ services:
       - -max-size
       - "${BENCH_MAX_SIZE:-65536}"
       - -phase
-      - "${BENCH_PHASE:-seed,put,query}"
+      - "${BENCH_PHASE:-seed,put,query,delete}"
     depends_on:
       gos3-btree:
         condition: service_healthy

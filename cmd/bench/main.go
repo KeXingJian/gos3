@@ -3,14 +3,17 @@
 // 它通过 HTTP Basic 鉴权的管理接口（与 scripts/seed-random-bin.sh 同源）：
 //   - seed：灌入 N 个对象（随机大小 / contentType / user-meta），填充索引；
 //   - put：在时长内并发随机上传对象，测量端到端 PUT 延迟与吞吐；
-//   - query：在时长内并发随机发索引查询（contentType / 大小范围 / 时间范围 / 前缀 / SQL）。
+//   - query：在时长内并发随机发索引查询，按 qtype 分开计时：
+//     contentType / size_range / time_range / prefix / pointget / negative / sql；
+//   - delete：并发删除已 seed 的对象（覆盖删除路径与二级索引摘除）。
 //
+// 每类指标都带 op + qtype 双 tag，避免把成本差一个数量级的查询混进同一个分位数。
 // 指标复用 internal/metrics：在内存聚合 p50/p95/p99，周期推送到 InfluxDB，
 // 用 -engine 区分 LSM / B+ 树两轮。
 //
 // 用法：
 //
-//	go run ./cmd/bench -engine=lsm -phase=seed,put,query -count=50000 \
+//	go run ./cmd/bench -engine=lsm -phase=seed,put,query,delete -count=50000 \
 //	    -concurrency=32 -duration=60s -influx-url=http://127.0.0.1:8086
 package main
 
@@ -30,6 +33,9 @@ import (
 
 	"github.com/kxj/gos3/internal/metrics"
 )
+
+// seedObjects 记录本轮 seed 的对象数，查询阶段的点查 key 范围由它决定。
+var seedObjects int
 
 var contentTypeSet = []string{
 	"image/jpeg", "text/plain", "application/pdf", "video/mp4", "application/json",
@@ -114,6 +120,25 @@ func (c *benchClient) sql(query string) (int, error) {
 	return resp.StatusCode, nil
 }
 
+func (c *benchClient) deleteObject(bucket, key string) (int, error) {
+	u := fmt.Sprintf("/gos3/admin/buckets/%s/objects/%s", url.PathEscape(bucket), url.PathEscape(key))
+	resp, err := c.do(http.MethodDelete, u, nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode, nil
+}
+
+// observe 记录一次客户端延迟，并按 qtype 细分（供看板定位是哪类查询在主导）。
+func observe(tags map[string]string, d time.Duration, ok bool) {
+	metrics.Observe("bench_client", tags, d)
+	if !ok {
+		metrics.Add("bench_client", tags, "errors", 1)
+	}
+}
+
 // ---- 阶段 ----
 
 func runSeed(c *benchClient, bucket string, count, concurrency, minSize, maxSize int) {
@@ -193,6 +218,12 @@ func runPut(c *benchClient, bucket string, d time.Duration, concurrency, minSize
 	report("put", ops.Load(), errors.Load(), bytesN.Load(), elapsed)
 }
 
+// runQuery 在时长内并发随机发索引查询。
+//
+// 关键：按 qtype 打 tag 分别计时。改造前的版本把 contentType / 大小范围 / 时间范围 /
+// 前缀 / SQL 混进一个 op=query 里，五类查询成本差一个数量级，混在一起既看不出
+// 差异来自哪里，也给不出可解释的分位数。这里逐类分开，且补了两类对「有序结构」
+// 最敏感的负载：pointget（主键定位 + 顺扫）与 negative（命中为空的负查询）。
 func runQuery(c *benchClient, bucket string, d time.Duration, concurrency int) {
 	var ops, errors atomic.Int64
 	deadline := time.Now().Add(d)
@@ -206,32 +237,47 @@ func runQuery(c *benchClient, bucket string, d time.Duration, concurrency int) {
 				start := time.Now()
 				code := 0
 				var err error
-				switch r.IntN(5) {
-				case 0: // contentType 等值（二级索引）
+				var qtype string
+				switch r.IntN(7) {
+				case 0: // contentType 等值（二级索引，有序快路径）
+					qtype = "content_type"
 					ct := contentTypeSet[r.IntN(len(contentTypeSet))]
 					q := url.Values{"contentType": {ct}, "limit": {"100"}}
 					code, _, err = c.search(bucket, q)
-				case 1: // 大小范围（size 分档索引）
+				case 1: // 大小范围（size 分档索引，需物化重排）
+					qtype = "size_range"
 					q := url.Values{"minSize": {"1024"}, "maxSize": {"1048576"}, "limit": {"100"}}
 					code, _, err = c.search(bucket, q)
-				case 2: // 时间范围（time 索引）
+				case 2: // 时间范围（time 索引，需物化重排）
+					qtype = "time_range"
 					after := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 					q := url.Values{"after": {after}, "limit": {"100"}}
 					code, _, err = c.search(bucket, q)
 				case 3: // 前缀（bucket 主键扫描）
+					qtype = "prefix"
 					q := url.Values{"prefix": {"obj-0000"}, "limit": {"100"}}
 					code, _, err = c.search(bucket, q)
+				case 4: // 点查：主键等值，有序结构的最理想场景
+					qtype = "pointget"
+					key := fmt.Sprintf("obj-%08d", r.IntN(seedObjects))
+					q := url.Values{"key": {key}, "limit": {"10"}}
+					code, _, err = c.search(bucket, q)
+				case 5: // 负查询：命中必然为空，考察 Seek 定位与索引早停
+					qtype = "negative"
+					q := url.Values{"prefix": {fmt.Sprintf("absent-%08d", r.IntN(1<<20))}, "limit": {"10"}}
+					code, _, err = c.search(bucket, q)
 				default: // SQL
+					qtype = "sql"
 					ct := contentTypeSet[r.IntN(len(contentTypeSet))]
 					query := fmt.Sprintf("SELECT key,size FROM S3Object WHERE bucket = '%s' AND contentType = '%s' LIMIT 100", bucket, ct)
 					code, err = c.sql(query)
 				}
-				tags := map[string]string{"op": "query"}
-				metrics.Observe("bench_client", tags, time.Since(start))
+				tags := map[string]string{"op": "query", "qtype": qtype}
+				ok := err == nil && code == http.StatusOK
+				observe(tags, time.Since(start), ok)
 				ops.Add(1)
-				if err != nil || code != http.StatusOK {
+				if !ok {
 					errors.Add(1)
-					metrics.Add("bench_client", tags, "errors", 1)
 				}
 			}
 		}(w)
@@ -239,6 +285,41 @@ func runQuery(c *benchClient, bucket string, d time.Duration, concurrency int) {
 	wg.Wait()
 	elapsed := time.Since(deadline.Add(-d)).Seconds()
 	report("query", ops.Load(), errors.Load(), 0, elapsed)
+}
+
+// runDelete 并发删除已 seed 的对象（每轮独立 key 空间，避免误删查询阶段的数据）。
+// 删除是两套有序结构差异最大的操作（摘主键 + 摘 4 个二级索引 + promoteLatest 范围扫），
+// 改造前的实验完全没有覆盖。
+func runDelete(c *benchClient, bucket string, d time.Duration, concurrency, count int) {
+	var ops, errors atomic.Int64
+	var keySeq atomic.Int64
+	deadline := time.Now().Add(d)
+	var wg sync.WaitGroup
+	for w := 0; w < concurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for time.Now().Before(deadline) {
+				n := keySeq.Add(1)
+				if n > int64(count) {
+					return
+				}
+				key := fmt.Sprintf("obj-%08d", n)
+				start := time.Now()
+				code, err := c.deleteObject(bucket, key)
+				tags := map[string]string{"op": "delete"}
+				ok := err == nil && code == http.StatusOK
+				observe(tags, time.Since(start), ok)
+				ops.Add(1)
+				if !ok {
+					errors.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(deadline.Add(-d)).Seconds()
+	report("delete", ops.Load(), errors.Load(), 0, elapsed)
 }
 
 // ---- 工具 ----
@@ -283,7 +364,7 @@ func main() {
 	count := flag.Int("count", 10000, "objects to seed")
 	concurrency := flag.Int("concurrency", 16, "workers per phase")
 	duration := flag.Duration("duration", 30*time.Second, "duration of put/query phases")
-	phase := flag.String("phase", "seed,put,query", "comma-separated phases: seed,put,query")
+	phase := flag.String("phase", "seed,put,query", "comma-separated phases: seed,put,query,delete")
 	engine := flag.String("engine", "lsm", "engine tag for metrics (lsm|btree)")
 	influxURL := flag.String("influx-url", "", "InfluxDB URL (empty = disabled)")
 	influxOrg := flag.String("influx-org", "spring-watch", "InfluxDB org")
@@ -291,11 +372,18 @@ func main() {
 	influxToken := flag.String("influx-token", "sw-token-2024", "InfluxDB token")
 	minSize := flag.Int("min-size", 1024, "min object bytes")
 	maxSize := flag.Int("max-size", 65536, "max object bytes")
+	round := flag.String("round", "", "round label for metrics (e.g. r1)")
 	flag.Parse()
+
+	seedObjects = *count
 
 	c := newBenchClient(*endpoint, *ak, *sk)
 
-	metrics.SetGlobalTags(map[string]string{"engine": *engine})
+	globalTags := map[string]string{"engine": *engine}
+	if *round != "" {
+		globalTags["round"] = *round
+	}
+	metrics.SetGlobalTags(globalTags)
 	var flusher *metrics.Flusher
 	if *influxURL != "" {
 		flusher = metrics.StartFlusher(*influxURL, *influxToken, *influxOrg, *influxBucket, 5*time.Second, nil, nil)
@@ -311,6 +399,9 @@ func main() {
 	}
 	if phases["query"] {
 		runQuery(c, *bucket, *duration, *concurrency)
+	}
+	if phases["delete"] {
+		runDelete(c, *bucket, *duration, *concurrency, *count)
 	}
 
 	if flusher != nil {

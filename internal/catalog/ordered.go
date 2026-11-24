@@ -1,7 +1,7 @@
 package catalog
 
 // iterator 是按键升序的只读迭代器（跳表与 B+ 树共用）。
-// 调用方用完后必须调用 Release 释放底层资源（btree 的 iter.Pull2 goroutine；
+// 调用方用完后必须调用 Release 释放底层资源（btree 实现释放其持有的大树引用；
 // 跳表实现为空操作）。扫描 helper 与各内联循环均已 defer Release。
 type iterator interface {
 	Valid() bool

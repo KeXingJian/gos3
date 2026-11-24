@@ -221,6 +221,7 @@ func parseCatalogFilter(q url.Values) (catalog.Filter, error) {
 	f := catalog.Filter{
 		Bucket:      q.Get("bucket"),
 		Prefix:      q.Get("prefix"),
+		Key:         q.Get("key"),
 		ContentType: q.Get("contentType"),
 		Token:       q.Get("token"),
 	}

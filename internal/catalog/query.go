@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/kxj/gos3/internal/metrics"
 )
 
 const (
@@ -201,6 +203,21 @@ func (f Filter) match(d *Doc) bool {
 	return true
 }
 
+// 分段计时的 tag 预计算：查询热路径上每条一次 Observe，若每次现造 map
+// 会引入与有序结构无关的分配（跳表 / B+ 树同等受害，但仍是噪声）。
+var (
+	searchScanTags = map[string]map[string]string{
+		"index":  {"op": "search_scan", "scan_mode": "index"},
+		"bucket": {"op": "search_scan", "scan_mode": "bucket"},
+		"full":   {"op": "search_scan", "scan_mode": "full"},
+	}
+	searchSortTags = map[string]map[string]string{
+		"index":  {"op": "search_sort", "scan_mode": "index"},
+		"bucket": {"op": "search_sort", "scan_mode": "bucket"},
+		"full":   {"op": "search_sort", "scan_mode": "full"},
+	}
+)
+
 // search 在内存索引上执行查询。调用方必须持有 Engine 的读锁。
 func (ix *memoryIndex) search(f Filter, gen uint64) (SearchResult, error) {
 	f, err := f.normalized()
@@ -222,18 +239,22 @@ func (ix *memoryIndex) search(f Filter, gen uint64) (SearchResult, error) {
 		tok = &t
 	}
 
-	scan, iter := ix.candidates(f, tok)
+	scan, iter, ordered := ix.candidates(f, tok)
 	res := SearchResult{Gen: gen, Scan: scan, Docs: make([]Doc, 0, f.Limit)}
 	var tokenPK []byte
 	if tok != nil {
 		tokenPK = primaryKey(tok.Bucket, tok.Key, tok.VersionID)
 	}
 
-	if scan == "bucket" || scan == "full" {
-		// 主键本身有序：直接流式收集 limit+1 条，不需要排序/全量物化。
+	start := time.Now()
+	if ordered {
+		// 候选迭代本身按主键有序（主键前缀 / contentType / meta / tag 索引），
+		// 直接流式收集 limit+1 条即可：既不需要物化全部命中，也不需要再排序。
+		// 这条快路径是有序结构（跳表 / B+ 树）真实能力的体现：Seek 一次定位，
+		// 之后顺序前进，扫够 limit+1 条就停。
 		iter(func(d *Doc) bool {
 			res.Scanned++
-			if tokenPK != nil && bytes.Compare(docPK(d), tokenPK) <= 0 {
+			if tokenPK != nil && pkCompare(d, tokenPK) <= 0 {
 				return true
 			}
 			if !f.match(d) {
@@ -242,8 +263,10 @@ func (ix *memoryIndex) search(f Filter, gen uint64) (SearchResult, error) {
 			res.Docs = append(res.Docs, cloneDoc(d))
 			return len(res.Docs) <= f.Limit
 		})
+		metrics.Observe("gos3_catalog", searchScanTags[scan], time.Since(start))
 	} else {
-		// 二级索引只用于裁剪候选集；最终统一按主键排序，保证分页稳定。
+		// 时间 / 大小分档索引只是「按时间序 / 按分档序」有序，与主键序不一致，
+		// 必须物化命中集后统一按主键排序，才能保证分页游标稳定。
 		matched := make([]queryDoc, 0)
 		iter(func(d *Doc) bool {
 			res.Scanned++
@@ -252,16 +275,21 @@ func (ix *memoryIndex) search(f Filter, gen uint64) (SearchResult, error) {
 			}
 			return true
 		})
+		scanCost := time.Since(start)
+		metrics.Observe("gos3_catalog", searchScanTags[scan], scanCost)
+
+		sortStart := time.Now()
 		sort.Slice(matched, func(i, j int) bool { return bytes.Compare(matched[i].pk, matched[j].pk) < 0 })
-		start := 0
+		from := 0
 		if tokenPK != nil {
-			start = sort.Search(len(matched), func(i int) bool {
+			from = sort.Search(len(matched), func(i int) bool {
 				return bytes.Compare(matched[i].pk, tokenPK) > 0
 			})
 		}
-		for i := start; i < len(matched) && len(res.Docs) <= f.Limit; i++ {
+		for i := from; i < len(matched) && len(res.Docs) <= f.Limit; i++ {
 			res.Docs = append(res.Docs, cloneDoc(matched[i].doc))
 		}
+		metrics.Observe("gos3_catalog", searchSortTags[scan], time.Since(sortStart))
 	}
 
 	if len(res.Docs) > f.Limit {
@@ -279,29 +307,31 @@ type queryDoc struct {
 	doc *Doc
 }
 
-// candidates 选择最 selective 的索引并返回候选迭代器与扫描方式。
+// candidates 选择最 selective 的索引并返回候选迭代器、扫描方式与「候选是否已按主键
+// 有序」标志。ordered=true 时查询层可流式收集（不物化、不排序），false 时（时间 /
+// 大小分档索引）需要物化后按主键重排，保证分页稳定。
 // 返回的迭代器只在读锁内使用。
-func (ix *memoryIndex) candidates(f Filter, tok *pageToken) (string, func(func(*Doc) bool)) {
+func (ix *memoryIndex) candidates(f Filter, tok *pageToken) (scan string, iter func(func(*Doc) bool), ordered bool) {
 	if f.Bucket != "" {
 		if f.Key != "" {
 			prefix := primaryKey(f.Bucket, f.Key, "")
-			return "bucket", scanPrimary(ix.primary, prefix, prefix)
+			return "bucket", scanPrimary(ix.primary, prefix, prefix), true
 		}
 		// 1) user-meta 等值（仅白名单 key 有索引）
 		for _, k := range sortedKeys(f.Meta) {
 			if ix.cfg.allowMeta(k) {
-				return "index", scanPrefix(ix.metaIx, encodeKeys(f.Bucket, k, f.Meta[k]))
+				return "index", scanPrefix(ix.metaIx, encodeKeys(f.Bucket, k, f.Meta[k])), true
 			}
 		}
 		// 2) tag 等值（仅白名单 key 有索引）
 		for _, k := range sortedKeys(f.Tag) {
 			if ix.cfg.allowTag(k) {
-				return "index", scanPrefix(ix.tagIx, encodeKeys(f.Bucket, k, f.Tag[k]))
+				return "index", scanPrefix(ix.tagIx, encodeKeys(f.Bucket, k, f.Tag[k])), true
 			}
 		}
 		// 3) contentType
 		if f.ContentType != "" {
-			return "index", scanPrefix(ix.ct, encodeKeys(f.Bucket, f.ContentType))
+			return "index", scanPrefix(ix.ct, encodeKeys(f.Bucket, f.ContentType)), true
 		}
 		// 4) 时间范围（time 索引按时间有序，可提前结束）
 		if (!f.After.IsZero() || !f.Before.IsZero()) &&
@@ -324,7 +354,7 @@ func (ix *memoryIndex) candidates(f Filter, tok *pageToken) (string, func(func(*
 						return
 					}
 				}
-			}
+			}, false
 		}
 		// 5) 大小分档（仅当没有更 selective 的 prefix 时；分档粗，仍需内存精确过滤）
 		if f.Prefix == "" && (f.MinSizeSet || f.MaxSizeSet) {
@@ -352,7 +382,7 @@ func (ix *memoryIndex) candidates(f Filter, tok *pageToken) (string, func(func(*
 						return
 					}
 				}
-			}
+			}, false
 		}
 		// 6) 主键前缀（bucket + object prefix）
 		prefix := keyPrefix(f.Bucket, f.Prefix)
@@ -363,7 +393,7 @@ func (ix *memoryIndex) candidates(f Filter, tok *pageToken) (string, func(func(*
 				start = tp
 			}
 		}
-		return "bucket", scanPrimary(ix.primary, start, prefix)
+		return "bucket", scanPrimary(ix.primary, start, prefix), true
 	}
 
 	// 无 bucket：只能全索引扫描（按主键有序）。
@@ -371,7 +401,7 @@ func (ix *memoryIndex) candidates(f Filter, tok *pageToken) (string, func(func(*
 	if tok != nil {
 		start = primaryKey(tok.Bucket, tok.Key, tok.VersionID)
 	}
-	return "full", scanPrimary(ix.primary, start, nil)
+	return "full", scanPrimary(ix.primary, start, nil), true
 }
 
 func scanPrefix(m orderedMap, prefix []byte) func(func(*Doc) bool) {
@@ -410,6 +440,33 @@ func keyPrefix(bucket, prefix string) []byte {
 }
 
 func docPK(d *Doc) []byte { return primaryKey(d.Bucket, d.Key, d.VersionID) }
+
+// pkCompare 比较 d 的主键与已编码主键 pk（语义等价于 bytes.Compare(docPK(d), pk)），
+// 但按字段逐段比较、不拼接切片：一次 index 查询有数万候选，逐条拼主键的分配
+// 会喧宾夺主，把有序结构本身的差异淹掉。
+func pkCompare(d *Doc, pk []byte) int {
+	for _, f := range [3]string{d.Bucket, d.Key, d.VersionID} {
+		v := []byte(f)
+		if len(pk) < len(v) {
+			return bytes.Compare(v, pk)
+		}
+		if c := bytes.Compare(v, pk[:len(v)]); c != 0 {
+			return c
+		}
+		pk = pk[len(v):]
+		if len(pk) == 0 {
+			// pk 少了分隔符，说明 docPK(d) 更长
+			return 1
+		}
+		if pk[0] != 0 {
+			// pk 在该字段末尾多出正字节，docPK(d) 的 NUL 更小
+			return -1
+		}
+		pk = pk[1:]
+	}
+	// 三段都比完：pk 尚有剩余说明 pk 更长，否则相等。
+	return bytes.Compare(nil, pk)
+}
 
 func cloneDoc(d *Doc) Doc {
 	c := *d

@@ -174,6 +174,37 @@ POST /gos3/admin/catalog/reindex        全量重建索引（仅 root）
 
 `docker-compose-influxdb.yaml` 提供了 InfluxDB 作为指标后端参考。
 
+`-metrics-influx-org` / `-metrics-influx-bucket` / `-metrics-influx-token` 可显式指定上报目标
+（从 WSL 启动 Windows 二进制时环境变量不会自动透传，实验脚本一律用 flag）。
+
+### LSM（跳表）vs B+ 树对照实验
+
+```bash
+# ① 冒烟（1 分钟，验证链路）：每引擎 1 轮
+ROUNDS=2 COUNT=500 CONCURRENCY=4 DURATION=5s SNAP_DOCS=200 ./scripts/run-bench.sh
+
+# ② 论文主证据：进程内微基准（纳秒分辨率，可做显著性检验）
+make bench-unit GO=/mnt/d/.jdks/go1.27.1/bin/go.exe
+
+# ③ 正式数据：docker ABBA 多轮（首次需 build，之后 SKIP_BUILD=1 复用）
+docker compose -f docker-compose-bench.yaml --profile lsm --profile btree build
+ROUNDS=4 BENCH_COUNT=5000 BENCH_CONCURRENCY=8 BENCH_DURATION=10s \
+  ./scripts/run-bench-docker.sh
+
+# ④ 只重算统计 / 自检
+node scripts/bench-stats.mjs --run-id <run-id> --out report.md
+node scripts/bench-stats.mjs --selftest
+```
+
+完整参数与判读门槛见
+[docs/lsm-vs-btree-experiment.md §8「怎么开启对照测试」](docs/lsm-vs-btree-experiment.md)。
+
+切换内存有序表：`-catalog-engine lsm|btree`；让快照轮转在实验中触发：`-catalog-snap-docs 20000`；
+多轮打标：`-metrics-round <run-id>-r<i>`（或环境变量 `GOS3_ROUND`，flag 优先）。
+
+完整的「实验设计 + 结果分析」见
+[docs/lsm-vs-btree-experiment-report.md](docs/lsm-vs-btree-experiment-report.md)。
+
 ## 元数据索引（Catalog）
 
 可选开启（`-catalog`），对标 MinIO AIStor 的 **Catalog / Metadata Search**：以 sidecar 元数据为唯一真相，旁挂建立索引，按对象属性检索，替代逐目录遍历。
@@ -265,6 +296,8 @@ scripts/                E2E 验证脚本
 | [docs/catalog-architecture.md](docs/catalog-architecture.md) | 元数据存储引擎架构 |
 | [docs/catalog-storage-engine.md](docs/catalog-storage-engine.md) | 引擎层深挖 |
 | [docs/file-metadata-reference.md](docs/file-metadata-reference.md) | 文件元数据参考 |
+| [docs/lsm-vs-btree-experiment.md](docs/lsm-vs-btree-experiment.md) | LSM（跳表）vs B+ 树对照实验方法与合理性 |
+| [docs/lsm-vs-btree-experiment-report.md](docs/lsm-vs-btree-experiment-report.md) | 对照实验：实验设计与结果分析（论文素材） |
 
 ## 测试与验证
 
