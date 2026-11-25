@@ -609,6 +609,8 @@ func (h *Handler) ListObjectVersions(w http.ResponseWriter, r *http.Request, buc
 		Delimiter: q.Get("delimiter"),
 		Marker:    q.Get("key-marker"),
 		MaxKeys:   normalizeMax(q.Get("max-keys")),
+		// 版本游标：与 key-marker 配合，从同一 key 内的下一个版本继续。
+		VersionIDMarker: q.Get("version-id-marker"),
 	}
 	res, err := h.Store.ListObjectVersions(r.Context(), bucket, opts)
 	if err != nil {

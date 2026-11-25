@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/kxj/gos3/internal/lifecycle"
@@ -42,7 +43,49 @@ const (
 	VersioningSuspended = "Suspended"
 
 	NullVersionID = "null"
+
+	// DefaultVersioning 是新建 bucket 的默认版本控制状态：默认开启版本控制。
+	DefaultVersioning = VersioningEnabled
 )
+
+// Option 是存储后端的可选配置。
+type Option func(*options)
+
+type options struct {
+	versioningDefault string
+}
+
+// WithVersioningDefault 设置新建 bucket 的默认版本控制状态
+// （Enabled / Suspended / Disabled）。不传时使用 DefaultVersioning（默认开启版本控制）。
+func WithVersioningDefault(status string) Option {
+	return func(o *options) { o.versioningDefault = status }
+}
+
+// newOptions 汇总可选配置，缺省值即 DefaultVersioning。
+func newOptions(opts []Option) options {
+	o := options{versioningDefault: DefaultVersioning}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	return o
+}
+
+// NormalizeVersioning 把外部输入的版本控制状态归一化到内部常量。
+// 额外接受 Disabled/off/false 等写法，便于命令行直接使用。
+func NormalizeVersioning(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "disabled", "off", "false", "none":
+		return VersioningDisabled, nil
+	case strings.ToLower(VersioningEnabled):
+		return VersioningEnabled, nil
+	case strings.ToLower(VersioningSuspended):
+		return VersioningSuspended, nil
+	default:
+		return "", ErrInvalidVersioning
+	}
+}
 
 type BucketInfo struct {
 	Name    string
@@ -101,6 +144,10 @@ type ListOptions struct {
 	Delimiter string
 	Marker    string
 	MaxKeys   int
+	// VersionIDMarker 与 Marker 配合使用：列出对象版本时，Marker 是 key 游标，
+	// VersionIDMarker 是同一 key 内的版本游标。两者都非空时，从该版本的下一个版本继续。
+	// 只给 Marker 时跳过整个 key（与 S3 的 key-marker 语义一致）。
+	VersionIDMarker string
 }
 
 type ListObjectsResult struct {

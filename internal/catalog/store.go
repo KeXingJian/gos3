@@ -229,9 +229,6 @@ func (s *Indexed) PutObjectTagging(ctx context.Context, bucket, object, versionI
 	if err := s.Store.PutObjectTagging(ctx, bucket, object, versionID, tags); err != nil {
 		return err
 	}
-	if versionID == "" {
-		versionID = store.NullVersionID
-	}
 	s.enqueueTagVersion(ctx, bucket, object, versionID)
 	return nil
 }
@@ -239,12 +236,15 @@ func (s *Indexed) DeleteObjectTagging(ctx context.Context, bucket, object, versi
 	if err := s.Store.DeleteObjectTagging(ctx, bucket, object, versionID); err != nil {
 		return err
 	}
-	if versionID == "" {
-		versionID = store.NullVersionID
-	}
 	s.enqueueTagVersion(ctx, bucket, object, versionID)
 	return nil
 }
+
+// enqueueTagVersion 把受影响版本的最新元数据重新投递进索引。
+//
+// versionID 为空表示「操作的是当前最新版本」：此时按 IsLatest 匹配，
+// 不能先归一化成 "null" —— 版本化桶的最新版本号是随机串而不是 "null"，
+// 归一化后永远匹配不上，标签就再也进不了索引。
 func (s *Indexed) enqueueTagVersion(ctx context.Context, bucket, object, versionID string) {
 	_ = s.Store.WalkVersions(ctx, bucket, func(v store.VersionInfo) error {
 		if v.Name == object && (versionID == v.VersionID || versionID == "" && v.IsLatest) {

@@ -104,6 +104,9 @@ if mc rm "$ALIAS/$BUCKET/small.txt" "$ALIAS/$BUCKET/large.bin" "$ALIAS/$BUCKET/s
 else
   bad "delete objects"
 fi
+# 默认开启版本控制：删除只生成删除标记，历史版本仍在，bucket 依旧非空，
+# 必须连历史版本一起删（--versions）才能删空并删掉 bucket。
+mc rm --recursive --force --versions "$ALIAS/$BUCKET" >/dev/null 2>&1 || true
 if mc rb "$ALIAS/$BUCKET" >/dev/null 2>&1; then ok "remove empty bucket"; else bad "remove empty bucket"; fi
 
 mc mb "$ALIAS/$BUCKET" >/dev/null 2>&1
@@ -113,12 +116,14 @@ if mc rb "$ALIAS/$BUCKET" >/dev/null 2>&1; then
 else
   ok "non-empty bucket rejected"
 fi
-mc rm --force "$ALIAS/$BUCKET/x.txt" >/dev/null 2>&1 || true
+mc rm --recursive --force --versions "$ALIAS/$BUCKET" >/dev/null 2>&1 || true
 mc rb "$ALIAS/$BUCKET" >/dev/null 2>&1 || true
 
 VBUCKET="$BUCKET-ver"
 mc rb --force "$ALIAS/$VBUCKET" >/dev/null 2>&1 || true
 mc mb "$ALIAS/$VBUCKET" >/dev/null 2>&1
+# 新建 bucket 默认就是 Enabled（默认开启版本控制），无需再显式 enable。
+if mc version info "$ALIAS/$VBUCKET" 2>/dev/null | grep -qi "enabled"; then ok "versioning enabled by default"; else bad "versioning enabled by default"; fi
 if mc version enable "$ALIAS/$VBUCKET" >/dev/null 2>&1; then ok "versioning enable"; else bad "versioning enable"; fi
 if mc version info "$ALIAS/$VBUCKET" 2>/dev/null | grep -qi "enabled"; then ok "versioning status enabled"; else bad "versioning status enabled"; fi
 

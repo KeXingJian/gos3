@@ -3,6 +3,7 @@ package api
 import (
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -15,8 +16,9 @@ import (
 const maxPresignExpiry = 7 * 24 * 3600
 
 // adminPresign 生成对象下载的预签名 URL（使用当前登录身份的凭据签名）。
-// GET /gos3/admin/presign?bucket=&object=[&expires=秒]
+// GET /gos3/admin/presign?bucket=&object=[&expires=秒][&versionId=xxx]
 // expires 默认 3600，范围 1..maxPresignExpiry（7 天）
+// versionId 非空时签发指向该历史版本的 URL（与 S3 的 versionId 语义一致）。
 // 响应：200 JSON {"url": "...", "expires": N}
 func (h *Handler) adminPresign(w http.ResponseWriter, r *http.Request, sess adminSession) {
 	if r.Method != http.MethodGet {
@@ -53,7 +55,13 @@ func (h *Handler) adminPresign(w http.ResponseWriter, r *http.Request, sess admi
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	link := sign.PresignGetURL(scheme, r.Host, "/"+bucket+"/"+object, sess.Credentials, h.Region, time.Now(), time.Duration(expires)*time.Second)
+	// 指定版本时把 versionId 一起写进查询串并参与签名，否则下载到的是最新版本。
+	versionID := q.Get("versionId")
+	extra := url.Values{}
+	if versionID != "" {
+		extra.Set("versionId", versionID)
+	}
+	link := sign.PresignGetURLWithQuery(scheme, r.Host, "/"+bucket+"/"+object, extra, sess.Credentials, h.Region, time.Now(), time.Duration(expires)*time.Second)
 	writeJSONStatus(w, http.StatusOK, map[string]any{"url": link, "expires": expires})
 }
 
@@ -62,10 +70,10 @@ func (h *Handler) adminPresign(w http.ResponseWriter, r *http.Request, sess admi
 //   - GET    /gos3/admin/buckets                              列出 bucket
 //   - PUT    /gos3/admin/buckets?name=                        创建 bucket
 //   - DELETE /gos3/admin/buckets/{bucket}                     删除 bucket
-//   - GET    /gos3/admin/buckets/{bucket}/objects[?prefix=&delimiter=]  列出对象
-//   - GET    /gos3/admin/buckets/{bucket}/objects/{object}           下载对象内容
+//   - GET    /gos3/admin/buckets/{bucket}/objects[?prefix=&delimiter=&versions=]  列出对象
+//   - GET    /gos3/admin/buckets/{bucket}/objects/{object}[?versionId=]  下载对象内容
 //   - PUT    /gos3/admin/buckets/{bucket}/objects/{object}           上传对象
-//   - DELETE /gos3/admin/buckets/{bucket}/objects/{object}           删除对象
+//   - DELETE /gos3/admin/buckets/{bucket}/objects/{object}[?versionId=]  删除对象
 func (h *Handler) serveAdminBuckets(w http.ResponseWriter, r *http.Request, rest string) {
 	if rest == "" || rest == "/" {
 		switch r.Method {
@@ -139,6 +147,13 @@ func (h *Handler) serveAdminBuckets(w http.ResponseWriter, r *http.Request, rest
 			Delimiter: q.Get("delimiter"),
 			Marker:    q.Get("marker"),
 			MaxKeys:   maxKeys,
+			// 版本游标：与 marker 配合，从同一 key 内的下一个版本继续。
+			VersionIDMarker: q.Get("versionIdMarker"),
+		}
+		// ?versions=true 时列出对象的所有版本（含删除标记），供 UI 展示版本历史。
+		if allVersions, err := strconv.ParseBool(q.Get("versions")); err == nil && allVersions {
+			h.adminListVersions(w, r, bucket, opts)
+			return
 		}
 		// 优先走内存 LSM 索引（catalog 启用时），否则退回暴力遍历 sidecar。
 		var res store.ListObjectsResult
@@ -153,10 +168,11 @@ func (h *Handler) serveAdminBuckets(w http.ResponseWriter, r *http.Request, rest
 			}
 		}
 		type objectView struct {
-			Key      string `json:"key"`
-			Size     int64  `json:"size"`
-			ETag     string `json:"etag"`
-			Modified string `json:"modified"`
+			Key       string `json:"key"`
+			Size      int64  `json:"size"`
+			ETag      string `json:"etag"`
+			Modified  string `json:"modified"`
+			VersionID string `json:"versionId"`
 		}
 		out := struct {
 			Objects     []objectView `json:"objects"`
@@ -165,7 +181,10 @@ func (h *Handler) serveAdminBuckets(w http.ResponseWriter, r *http.Request, rest
 			NextMarker  string       `json:"nextMarker,omitempty"`
 		}{Objects: []objectView{}, Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextMarker}
 		for _, o := range res.Objects {
-			out.Objects = append(out.Objects, objectView{Key: o.Name, Size: o.Size, ETag: o.ETag, Modified: o.ModTime.UTC().Format(time.RFC3339)})
+			out.Objects = append(out.Objects, objectView{
+				Key: o.Name, Size: o.Size, ETag: o.ETag,
+				Modified: o.ModTime.UTC().Format(time.RFC3339), VersionID: o.VersionID,
+			})
 		}
 		writeJSONStatus(w, http.StatusOK, out)
 		return
@@ -174,7 +193,8 @@ func (h *Handler) serveAdminBuckets(w http.ResponseWriter, r *http.Request, rest
 	object := tail
 	switch r.Method {
 	case http.MethodGet:
-		rc, info, err := h.Store.GetObject(r.Context(), bucket, object, "")
+		versionID := r.URL.Query().Get("versionId")
+		rc, info, err := h.Store.GetObject(r.Context(), bucket, object, versionID)
 		if err != nil {
 			h.writeStoreError(w, r, err)
 			return
@@ -183,6 +203,9 @@ func (h *Handler) serveAdminBuckets(w http.ResponseWriter, r *http.Request, rest
 		w.Header().Set("Content-Type", info.ContentType)
 		w.Header().Set("ETag", quoteETag(info.ETag))
 		w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
+		if info.VersionID != "" {
+			w.Header().Set("x-amz-version-id", info.VersionID)
+		}
 		_, _ = io.Copy(w, rc)
 	case http.MethodPut:
 		start := time.Now()
@@ -197,12 +220,50 @@ func (h *Handler) serveAdminBuckets(w http.ResponseWriter, r *http.Request, rest
 		metrics.Add("gos3_http", tags, "bytes", uint64(info.Size))
 		writeJSONStatus(w, http.StatusOK, map[string]string{"etag": info.ETag, "versionId": info.VersionID})
 	case http.MethodDelete:
-		if _, err := h.Store.DeleteObject(r.Context(), bucket, object, ""); err != nil {
+		versionID := r.URL.Query().Get("versionId")
+		res, err := h.Store.DeleteObject(r.Context(), bucket, object, versionID)
+		if err != nil {
 			h.writeStoreError(w, r, err)
 			return
 		}
-		writeJSONStatus(w, http.StatusOK, map[string]string{"status": "ok"})
+		writeJSONStatus(w, http.StatusOK, map[string]string{"status": "ok", "versionId": res.VersionID})
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+// adminListVersions 列出 bucket 下对象的所有版本（含删除标记）。
+// GET /gos3/admin/buckets/{bucket}/objects?versions=true
+// 响应：200 JSON {"objects":[{key,size,etag,modified,versionId,isLatest,deleteMarker}], ...}
+func (h *Handler) adminListVersions(w http.ResponseWriter, r *http.Request, bucket string, opts store.ListOptions) {
+	res, err := h.Store.ListObjectVersions(r.Context(), bucket, opts)
+	if err != nil {
+		writeAdminError(w, err)
+		return
+	}
+	type versionView struct {
+		Key          string `json:"key"`
+		Size         int64  `json:"size"`
+		ETag         string `json:"etag"`
+		Modified     string `json:"modified"`
+		VersionID    string `json:"versionId"`
+		IsLatest     bool   `json:"isLatest"`
+		DeleteMarker bool   `json:"deleteMarker"`
+	}
+	out := struct {
+		Objects     []versionView `json:"objects"`
+		Prefixes    []string      `json:"prefixes"`
+		IsTruncated bool          `json:"isTruncated"`
+		NextMarker  string        `json:"nextMarker,omitempty"`
+	}{Objects: []versionView{}, Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextKeyMarker}
+	for _, v := range res.Versions {
+		out.Objects = append(out.Objects, versionView{
+			Key: v.Name, Size: v.Size, ETag: v.ETag,
+			Modified:     v.ModTime.UTC().Format(time.RFC3339),
+			VersionID:    v.VersionID,
+			IsLatest:     v.IsLatest,
+			DeleteMarker: v.DeleteMarker,
+		})
+	}
+	writeJSONStatus(w, http.StatusOK, out)
 }

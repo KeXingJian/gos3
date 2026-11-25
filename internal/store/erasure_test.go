@@ -482,6 +482,7 @@ func TestWriteFailsWithoutNamespaceLock(t *testing.T) {
 }
 
 // TestDeleteObjectCommitsBeforeDataRemoval 校验删除提交后对象不再可见。
+// 默认开启版本控制：删除生成删除标记，旧版本仍可按版本号读回，但「最新版本」不可见。
 func TestDeleteObjectCommitsBeforeDataRemoval(t *testing.T) {
 	ctx := context.Background()
 	e, _ := newTestErasure(t, 4, 2, 2)
@@ -491,8 +492,8 @@ func TestDeleteObjectCommitsBeforeDataRemoval(t *testing.T) {
 	if _, err := e.DeleteObject(ctx, "bkt", "obj", ""); err != nil {
 		t.Fatalf("DeleteObject: %v", err)
 	}
-	if _, err := getBody(t, e, "bkt", "obj"); !errors.Is(err, ErrObjectNotFound) {
-		t.Fatalf("GetObject after delete = %v, want ErrObjectNotFound", err)
+	if _, err := getBody(t, e, "bkt", "obj"); !errors.Is(err, ErrDeleteMarker) {
+		t.Fatalf("GetObject after delete = %v, want ErrDeleteMarker", err)
 	}
 	res, err := e.ListObjects(ctx, "bkt", ListOptions{})
 	if err != nil {

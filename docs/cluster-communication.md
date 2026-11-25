@@ -236,16 +236,20 @@ sequenceDiagram
 
 | 操作 | 方法 | 盘范围 |
 | --- | --- | --- |
-| `MakeBucket` | `Stat` ×N + 对不存在的盘 `MakeDir`（新建数须 ≥ 写 quorum，否则 503） | 全部盘 |
+| `MakeBucket` | `Stat` ×N + 对不存在的盘 `MakeDir`（新建数须 ≥ 写 quorum，否则 503） + `WriteFile`(版本控制配置) ×N（须 ≥ 写 quorum） | 全部盘 |
 | `DeleteBucket` | `Stat`(存在性，读 quorum) / `Walk`(非空检查，读 quorum) + 每盘 `DeleteDir`(meta/data/multipart) ×3 | 全部盘 |
-| `GetBucketVersioning` | `Stat`(存在性) + `ReadFile`(配置，**第一块可读盘**) | 逐盘/单盘 |
+| `GetBucketVersioning` | `Stat`(存在性) + `ReadFile`(配置) ×N，**按读 quorum 归约** | 全部盘 |
 | `SetBucketVersioning` | `Stat`(存在性) + `WriteFile`(配置) ×N（须 ≥ 写 quorum） | 全部盘 |
 | `GetBucketLifecycle` | `Stat`(存在性) + `ReadFile`(.lifecycle.json，**第一块可读盘**) | 逐盘/单盘 |
 | `SetBucketLifecycle` | `Stat`(存在性) + `WriteFile`(.lifecycle.json) ×N（须 ≥ 写 quorum） | 全部盘 |
 | `DeleteBucketLifecycle` | `GetBucketLifecycle` + `DeleteFile` ×N | 全部盘 |
 
 `BucketExists` 需要达到读法定人数才能判定「存在」；无法判定时返回 503（而不是谎报 `NoSuchBucket`）。
-注意 `GetBucketVersioning` / `GetBucketLifecycle` 目前仍是「逐盘读取、命中即停」，**未做 quorum 归约**。
+注意 `GetBucketLifecycle` 目前仍是「逐盘读取、命中即停」，**未做 quorum 归约**；
+`GetBucketVersioning` 已按读 quorum 归约（单盘上的残留配置不足以改变全局状态）。
+
+新建 bucket 默认开启版本控制（`Enabled`），版本控制配置在建桶时按写 quorum 落盘；
+没有配置文件的旧 bucket 按服务端默认状态（`-versioning-default`，默认 `Enabled`）处理。
 
 ### 3.6 命名空间锁（写/删路径的额外 RPC）
 

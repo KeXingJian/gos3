@@ -45,13 +45,14 @@ func TestIndexedPutDelete(t *testing.T) {
 	if err := idx.MakeBucket(context.Background(), "bkt"); err != nil {
 		t.Fatal(err)
 	}
-	_, err = idx.PutObject(context.Background(), "bkt", "obj1", strings.NewReader("hello"), 5, "text/plain", map[string]string{"x-amz-meta-owner": "alice"})
+	info, err := idx.PutObject(context.Background(), "bkt", "obj1", strings.NewReader("hello"), 5, "text/plain", map[string]string{"x-amz-meta-owner": "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 2*time.Second, func() bool { return idx.Engine().Status().Docs == 1 })
 
-	d, ok := idx.Engine().View().primary.Get(primaryKey("bkt", "obj1", "null"))
+	// 默认开启版本控制：主键里的版本号是真实版本号，而不是 "null"。
+	d, ok := idx.Engine().View().primary.Get(primaryKey("bkt", "obj1", info.VersionID))
 	if !ok {
 		t.Fatal("doc missing in index")
 	}
@@ -63,16 +64,18 @@ func TestIndexedPutDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, 2*time.Second, func() bool {
-		d, _ := idx.Engine().View().primary.Get(primaryKey("bkt", "obj1", "null"))
+		d, _ := idx.Engine().View().primary.Get(primaryKey("bkt", "obj1", info.VersionID))
 		return d != nil && d.Tags["env"] == "prod"
 	})
 	if _, err := idx.DeleteObject(context.Background(), "bkt", "obj1", ""); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 2*time.Second, func() bool { return idx.Engine().Status().Docs == 0 })
+	// 版本化桶删除最新版本会生成删除标记，旧版本仍留在索引里（Doc 数回到 2：
+	// 一个旧版本 + 一个删除标记）。
+	waitFor(t, 2*time.Second, func() bool { return idx.Engine().Status().Docs == 2 })
 }
 
-// TestIndexedDeleteObjects 批量删除必须用底层真实结果（"null" 版本）入索引，
+// TestIndexedDeleteObjects 批量删除必须用底层真实结果（版本号/删除标记）入索引，
 // 不能拿请求里的空 VersionID 直接拼主键，否则会留下永远删不掉的脏文档。
 func TestIndexedDeleteObjects(t *testing.T) {
 	dir := t.TempDir()
@@ -91,10 +94,13 @@ func TestIndexedDeleteObjects(t *testing.T) {
 	if err := idx.MakeBucket(ctx, "bkt"); err != nil {
 		t.Fatal(err)
 	}
+	ids := map[string]string{}
 	for _, key := range []string{"a", "b", "c"} {
-		if _, err := idx.PutObject(ctx, "bkt", key, strings.NewReader("x"), 1, "text/plain", nil); err != nil {
+		info, err := idx.PutObject(ctx, "bkt", key, strings.NewReader("x"), 1, "text/plain", nil)
+		if err != nil {
 			t.Fatal(err)
 		}
+		ids[key] = info.VersionID
 	}
 	waitFor(t, 2*time.Second, func() bool { return idx.Engine().Status().Docs == 3 })
 
@@ -104,11 +110,12 @@ func TestIndexedDeleteObjects(t *testing.T) {
 			t.Fatalf("delete objects[%d]: %v", i, err)
 		}
 	}
-	waitFor(t, 2*time.Second, func() bool { return idx.Engine().Status().Docs == 1 })
-	if _, ok := idx.Engine().View().primary.Get(primaryKey("bkt", "a", "null")); ok {
-		t.Fatal("deleted object a still in index")
+	// 版本化桶删除生成删除标记：a/b 各多出一个删除标记文档，c 保持不变。
+	waitFor(t, 2*time.Second, func() bool { return idx.Engine().Status().Docs == 5 })
+	if _, ok := idx.Engine().View().primary.Get(primaryKey("bkt", "a", ids["a"])); !ok {
+		t.Fatal("deleted object a should keep its old version")
 	}
-	if _, ok := idx.Engine().View().primary.Get(primaryKey("bkt", "c", "null")); !ok {
+	if _, ok := idx.Engine().View().primary.Get(primaryKey("bkt", "c", ids["c"])); !ok {
 		t.Fatal("object c should remain")
 	}
 }
@@ -266,11 +273,14 @@ func TestIndexedRebuildFromStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 绕过装饰器，直接往底层 store 写对象（模拟「索引丢了但数据还在」）
+	versions := map[string]string{}
 	for i := 0; i < 5; i++ {
-		_, err := st.PutObject(context.Background(), "bkt", "obj-"+string(rune('a'+i)), strings.NewReader("x"), 1, "text/plain", nil)
+		key := "obj-" + string(rune('a'+i))
+		info, err := st.PutObject(context.Background(), "bkt", key, strings.NewReader("x"), 1, "text/plain", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
+		versions[key] = info.VersionID
 	}
 
 	// 创建 catalog：引擎应通过 rebuild 源从 sidecar 重建出 5 个对象
@@ -286,7 +296,7 @@ func TestIndexedRebuildFromStore(t *testing.T) {
 	}
 	for i := 0; i < 5; i++ {
 		key := "obj-" + string(rune('a'+i))
-		if _, ok := idx.Engine().View().primary.Get(primaryKey("bkt", key, "null")); !ok {
+		if _, ok := idx.Engine().View().primary.Get(primaryKey("bkt", key, versions[key])); !ok {
 			t.Fatalf("rebuilt doc %q missing", key)
 		}
 	}

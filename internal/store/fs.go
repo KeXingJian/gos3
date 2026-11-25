@@ -111,9 +111,12 @@ func (v fsVersion) toInfo(bucket, object string) ObjectInfo {
 type FS struct {
 	root string
 	log  *slog.Logger
+	// versioningDefault 是新建 bucket 的默认版本控制状态（默认开启版本控制）。
+	versioningDefault string
 }
 
-func NewFS(root string, log *slog.Logger) (*FS, error) {
+// NewFS 创建文件系统后端。opts 可用于覆盖新建 bucket 的默认版本控制状态。
+func NewFS(root string, log *slog.Logger, opts ...Option) (*FS, error) {
 	if root == "" {
 		return nil, errors.New("data directory is required")
 	}
@@ -124,7 +127,8 @@ func NewFS(root string, log *slog.Logger) (*FS, error) {
 	if err := os.MkdirAll(abs, 0o755); err != nil {
 		return nil, err
 	}
-	f := &FS{root: abs, log: log}
+	o := newOptions(opts)
+	f := &FS{root: abs, log: log, versioningDefault: o.versioningDefault}
 	log.Info("[gos3: storage-ready]", "root", abs)
 	return f, nil
 }
@@ -165,6 +169,8 @@ func (f *FS) partMetaPath(bucket, uploadID string, partNumber int) string {
 	return filepath.Join(f.uploadDir(bucket, uploadID), fmt.Sprintf("part.%d.json", partNumber))
 }
 
+// MakeBucket 创建 bucket，并写入默认版本控制配置。
+// 默认开启版本控制（fs.versioningDefault），因此新建 bucket 立刻具备版本化语义。
 func (f *FS) MakeBucket(ctx context.Context, bucket string) error {
 	if !validBucketName(bucket) {
 		return ErrInvalidBucketName
@@ -176,7 +182,13 @@ func (f *FS) MakeBucket(ctx context.Context, bucket string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	f.log.Info("[gos3: make-bucket]", "bucket", bucket)
+	// 先落版本控制配置，再对外宣告 bucket 存在：避免出现「bucket 已可见但仍是未版本化」的窗口。
+	// 配置写失败则回滚目录，保持「MakeBucket 要么成功要么没建」的原子性。
+	if err := writeJSONFile(f.bucketConfigPath(bucket), fsBucketConfig{Versioning: f.versioningDefault}); err != nil {
+		_ = os.RemoveAll(dir)
+		return err
+	}
+	f.log.Info("[gos3: make-bucket]", "bucket", bucket, "versioning", f.versioningDefault)
 	return nil
 }
 
@@ -269,6 +281,9 @@ func (f *FS) bucketEmpty(bucket string) (bool, error) {
 	return empty, nil
 }
 
+// GetBucketVersioning 返回 bucket 的版本控制状态。
+// 没有配置文件说明该 bucket 从未被显式设置过版本控制（例如升级前建的旧桶），
+// 此时按服务端默认状态（默认开启版本控制）处理，而不是回落到「关闭」。
 func (f *FS) GetBucketVersioning(ctx context.Context, bucket string) (string, error) {
 	if !validBucketName(bucket) {
 		return "", ErrInvalidBucketName
@@ -281,7 +296,7 @@ func (f *FS) GetBucketVersioning(ctx context.Context, bucket string) (string, er
 	var cfg fsBucketConfig
 	if err := readJSONFile(f.bucketConfigPath(bucket), &cfg); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return VersioningDisabled, nil
+			return f.versioningDefault, nil
 		}
 		return "", err
 	}
@@ -794,7 +809,12 @@ func buildVersionsResult(metas []objectMetaEntry, bucket string, opts ListOption
 		if !strings.HasPrefix(entry.key, opts.Prefix) {
 			continue
 		}
-		if opts.Marker != "" && entry.key <= opts.Marker {
+		// key 游标：整个 key 都在游标之前则跳过。
+		if opts.Marker != "" && entry.key < opts.Marker {
+			continue
+		}
+		// key 游标命中但没有版本游标：S3 的 key-marker 语义是「整个 key 跳过」。
+		if opts.Marker != "" && entry.key == opts.Marker && opts.VersionIDMarker == "" {
 			continue
 		}
 		if opts.Delimiter != "" {
@@ -818,6 +838,15 @@ func buildVersionsResult(metas []objectMetaEntry, bucket string, opts ListOption
 			}
 		}
 		for i, version := range entry.meta.Versions {
+			// 同一个 key 内的版本游标：命中游标版本本身时，从它的下一个版本继续。
+			if opts.Marker != "" && entry.key == opts.Marker && opts.VersionIDMarker != "" {
+				if version.VersionID == opts.VersionIDMarker {
+					continue
+				}
+				if !versionPassed(entry.meta.Versions, i, opts.VersionIDMarker) {
+					continue
+				}
+			}
 			if count >= max {
 				result.IsTruncated = true
 				result.NextKeyMarker = lastKey
@@ -836,6 +865,17 @@ func buildVersionsResult(metas []objectMetaEntry, bucket string, opts ListOption
 		}
 	}
 	return result
+}
+
+// versionPassed 判断 versions[i] 是否在游标版本之后。
+// 游标版本本身已由调用方跳过；游标版本不存在时按「整 key 跳过」处理（返回 false）。
+func versionPassed(versions []fsVersion, i int, markerVersionID string) bool {
+	for j := range versions {
+		if versions[j].VersionID == markerVersionID {
+			return j < i
+		}
+	}
+	return false
 }
 
 func (f *FS) WalkVersions(ctx context.Context, bucket string, fn func(VersionInfo) error) error {

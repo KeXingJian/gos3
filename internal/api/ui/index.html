@@ -118,16 +118,24 @@
 
   .badge{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:500;background:var(--surface-2);color:var(--muted);border:1px solid var(--border)}
   .badge.on{background:#e8ffea;color:#008a1e;border-color:#b8f0bf}
+  .badge.del{background:#fff0f0;color:#c62828;border-color:#f5c2c2}
+  code.ver{font-size:12px;color:var(--primary);background:var(--primary-soft);padding:1px 6px;border-radius:5px}
   .chip{display:inline-block;background:var(--primary-soft);color:var(--primary);border-radius:6px;padding:2px 8px;font-size:12px;margin:2px 3px 2px 0}
   .muted{color:var(--muted)}
   .right{margin-left:auto;display:flex;gap:8px}
   .empty{color:var(--muted);text-align:center;padding:28px 16px}
   .table-scroll{max-height:72vh;overflow:auto;margin:4px -4px 0}
-  .filter-panel{margin-top:10px;padding:10px 12px;border:1px solid var(--border);border-radius:9px;background:var(--surface-2)}
-  .filter-panel .row{gap:6px}
-  .filter-panel .field{margin-bottom:7px}
-  .filter-panel .field span{margin-bottom:3px}
-  .filter-panel .field input,.filter-panel .field select{padding:4px 6px;font-size:12.5px}
+  /* 子路由：桶列表 / 元数据筛选 用分段控件切换两个子视图 */
+  .subnav{display:flex;gap:4px;padding:3px;margin-bottom:12px;background:var(--surface-2);border:1px solid var(--border);border-radius:9px}
+  .subnav .seg{flex:1;border:none;background:transparent;border-radius:7px;padding:6px 8px;font-size:13px;font-weight:500;color:var(--muted);transition:background .15s,color .15s}
+  .subnav .seg:hover{color:var(--text)}
+  .subnav .seg.active{background:var(--surface);color:var(--primary);font-weight:600;box-shadow:var(--shadow)}
+  .subview{display:none}
+  .subview.active{display:block;animation:fade .18s ease}
+  .subview .row{gap:6px}
+  .subview .field{margin-bottom:7px}
+  .subview .field span{margin-bottom:3px}
+  .subview .field input,.subview .field select{padding:4px 6px;font-size:12.5px}
 
   .overlay{position:fixed;inset:0;background:rgba(16,24,40,.45);display:none;align-items:center;justify-content:center;z-index:40;padding:16px}
   .overlay.show{display:flex}
@@ -227,15 +235,31 @@
           <div class="card">
             <div class="card-head"><span class="title">Buckets</span><span class="right muted" id="bucketCount"></span></div>
             <div class="card-body">
-              <div class="row">
-                <button class="btn" onclick="openCreateBucket()">Create Bucket</button>
-                <button class="ghost" onclick="loadBuckets()">Refresh</button>
+              <div class="subnav">
+                <button class="seg active" data-subroute="list" onclick="subroute('list')">桶列表</button>
+                <button class="seg" data-subroute="meta" onclick="subroute('meta')">元数据筛选</button>
               </div>
-              <ul id="bucketList" class="list"></ul>
-              <div id="filterPanel" class="filter-panel">
+
+              <!-- 子路由：桶列表 -->
+              <div id="sub-list" class="subview active">
                 <div class="row">
-                  <label class="field"><span>Prefix</span><input id="prefix" placeholder="prefix"></label>
-                  <label class="field"><span>Content-Type</span><input id="catContentType" placeholder="例如 image/jpeg"></label>
+                  <button class="btn" onclick="openCreateBucket()">Create Bucket</button>
+                  <button class="ghost" onclick="loadBuckets()">Refresh</button>
+                </div>
+                <label class="field" style="margin-top:8px"><span>Prefix</span><input id="objPrefix" placeholder="prefix" onkeydown="if(event.key==='Enter'){event.preventDefault();loadObjects(true)}"></label>
+                <ul id="bucketList" class="list"></ul>
+              </div>
+
+              <!-- 子路由：元数据筛选 -->
+              <div id="sub-meta" class="subview">
+                <div class="row">
+                  <label class="field" style="flex:1"><span>Bucket</span>
+                    <select id="catBucket" style="width:100%" onchange="onCatBucketChange()"></select>
+                  </label>
+                </div>
+                <div class="row">
+                  <label class="field" style="flex:1"><span>Prefix</span><input id="prefix" placeholder="prefix"></label>
+                  <label class="field" style="flex:1"><span>Content-Type</span><input id="catContentType" placeholder="例如 image/jpeg"></label>
                 </div>
                 <div class="row">
                   <label class="field" style="flex:1"><span>最小 Size</span><input id="catMinSize" type="number" min="0" step="any"></label>
@@ -247,12 +271,16 @@
                   </label>
                 </div>
                 <div class="row">
-                  <label class="field"><span>修改时间开始</span><input id="catAfter" type="datetime-local"></label>
-                  <label class="field"><span>修改时间截止</span><input id="catBefore" type="datetime-local"></label>
+                  <label class="field" style="flex:1"><span>修改时间开始</span><input id="catAfter" type="datetime-local"></label>
+                  <label class="field" style="flex:1"><span>修改时间截止</span><input id="catBefore" type="datetime-local"></label>
                 </div>
                 <div class="row">
-                  <label class="field"><span>User metadata</span><input id="catMeta" placeholder="alice"></label>
-                  <label class="field"><span>Object tag</span><input id="catTag" placeholder="prod"></label>
+                  <label class="field" style="flex:1"><span>User metadata</span><input id="catMeta" placeholder="alice"></label>
+                  <label class="field" style="flex:1"><span>Object tag</span><input id="catTag" placeholder="prod"></label>
+                </div>
+                <div class="row">
+                  <label class="chk"><input id="catVersions" type="checkbox"><span>包含历史版本</span></label>
+                  <label class="chk"><input id="catDeleteMarkers" type="checkbox"><span>包含删除标记</span></label>
                 </div>
                 <div class="row" style="margin-top:2px">
                   <button class="btn sm" onclick="searchObjects(true)">搜索</button>
@@ -273,6 +301,7 @@
                   Upload
                   <input id="file" type="file" multiple onchange="uploadFiles()" style="display:none">
                 </label>
+                <label class="chk" style="padding:0"><input id="objVersions" type="checkbox" onchange="loadObjects()"><span>历史版本</span></label>
                 <button class="ghost sm" onclick="loadObjects()">Refresh</button>
                 <button class="danger sm" onclick="deleteBucket()">Delete Bucket</button>
               </span>
@@ -280,7 +309,7 @@
             <div class="card-body">
               <div class="table-scroll">
                 <table>
-                  <thead><tr><th>Key</th><th>Size</th><th>ETag</th><th>Modified</th><th></th></tr></thead>
+                  <thead><tr><th>Key</th><th>Bucket</th><th>Size</th><th>ETag</th><th>Modified</th><th>Version</th><th></th></tr></thead>
                   <tbody id="objectRows"></tbody>
                 </table>
               </div>
@@ -409,6 +438,8 @@ let creds = null;
 let isRoot = false;
 let currentBucket = null;
 let currentShareKey = null;
+let currentShareVersion = '';
+let currentShareBucket = null;
 let statusTimer = null;
 let objPage = 0;
 let objMarkers = [''];
@@ -417,6 +448,69 @@ let objNextMarker = '';
 const TITLES = { buckets:['Buckets','对象浏览 · 元数据筛选'], users:['Users','Identity & access keys'], policies:['Policies','IAM policy documents'] };
 let catalogNextToken = '';
 let catalogLastQuery = null;
+
+// 桶列表 / 元数据筛选 两个子路由；URL 形如 /ui/#/buckets/meta，便于直接分享定位。
+const SUB_ROUTES = ['list', 'meta'];
+const SUB_DEFAULT = 'list';
+let subRoute = SUB_DEFAULT;
+
+function subrouteFromHash() {
+  const m = /^#\/buckets\/([a-z]+)$/.exec(location.hash || '');
+  return m && SUB_ROUTES.indexOf(m[1]) >= 0 ? m[1] : SUB_DEFAULT;
+}
+
+// 切换子路由并同步到地址栏 hash；hashchange 是唯一的状态来源。
+function subroute(name) {
+  if (SUB_ROUTES.indexOf(name) < 0) name = SUB_DEFAULT;
+  subRoute = name;
+  location.hash = '#/buckets/' + name;
+  applySubRoute();
+}
+
+// 把当前子路由渲染到 DOM：分段控件高亮 + 对应子视图显隐。
+function applySubRoute() {
+  document.querySelectorAll('.subnav .seg').forEach(b => b.classList.toggle('active', b.dataset.subroute === subRoute));
+  SUB_ROUTES.forEach(r => {
+    const el = document.getElementById('sub-' + r);
+    if (el) el.classList.toggle('active', r === subRoute);
+  });
+  // 元数据筛选页依赖 bucket 选择器，切换过去时补齐桶列表。
+  if (subRoute === 'meta' && isRoot) loadBuckets();
+}
+
+// 桶下拉：元数据检索的 bucket 维度（留空 = 全部桶）。
+function catBucketName() {
+  const el = document.getElementById('catBucket');
+  return el ? el.value : '';
+}
+
+// 刷新元数据检索的 bucket 下拉，保留当前选择。
+function syncCatBucketOptions(buckets) {
+  const el = document.getElementById('catBucket');
+  if (!el) return;
+  const prev = el.value;
+  el.innerHTML = '';
+  const all = document.createElement('option');
+  all.value = '';
+  all.textContent = '全部桶';
+  el.appendChild(all);
+  (buckets || []).forEach(b => {
+    const opt = document.createElement('option');
+    opt.value = b.name;
+    opt.textContent = b.name;
+    el.appendChild(opt);
+  });
+  // 选中项已不存在时回落到「全部桶」，避免带着失效的 bucket 去查。
+  if (prev && (buckets || []).some(b => b.name === prev)) el.value = prev;
+  else el.value = '';
+}
+
+function onCatBucketChange() {
+  // 切换检索桶后重新走一次查询，旧的翻页 token 已失效。
+  catalogNextToken = '';
+  catalogLastQuery = null;
+  if (subRoute === 'meta' && isRoot) searchObjects(true);
+}
 
 const SIZE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'];
 const SIZE_MULT = { B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3, TB: 1024 ** 4 };
@@ -488,8 +582,12 @@ async function connect() {
 // 普通 IAM 用户只显示对象浏览页；用户/策略管理仅 root 可见（后端也会再次校验）。
 function applyRole() {
   document.querySelectorAll('[data-admin-only]').forEach(el => { el.style.display = isRoot ? '' : 'none'; });
-  // 筛选栏仅 root 可见（元数据搜索依赖 catalog 权限）；每次登录/登出都重置显隐状态
-  document.getElementById('filterPanel').style.display = isRoot ? '' : 'none';
+  // 元数据筛选子路由依赖 catalog 权限（仅 root）；每次登录/登出都重置显隐状态
+  const metaView = document.getElementById('sub-meta');
+  const metaSeg = document.querySelector('.subnav .seg[data-subroute="meta"]');
+  if (metaView) metaView.style.display = isRoot ? '' : 'none';
+  if (metaSeg) metaSeg.style.display = isRoot ? '' : 'none';
+  if (!isRoot && subRoute === 'meta') subroute(SUB_DEFAULT);
   if (!isRoot) {
     const onAdminTab = document.getElementById('tab-users').classList.contains('active') ||
       document.getElementById('tab-policies').classList.contains('active');
@@ -546,12 +644,16 @@ async function loadBuckets() {
       li.onclick = () => selectBucket(b.name);
       ul.appendChild(li);
     });
+    // 元数据筛选的 bucket 下拉与左侧列表同源。
+    syncCatBucketOptions(buckets);
   } catch (e) { setStatus(String(e.message || e), 'err'); }
 }
 
 function selectBucket(name) {
   currentBucket = name;
   document.getElementById('bucketTitle').textContent = name;
+  // 点桶即回到桶列表视图：元数据检索是独立维度，不随浏览选中项切换。
+  if (subRoute !== SUB_DEFAULT) subroute(SUB_DEFAULT);
   loadBuckets(); loadObjects();
 }
 
@@ -582,15 +684,16 @@ document.getElementById('createBucketModal').addEventListener('click', e => {
   if (e.target.id === 'createBucketModal') closeCreateBucket();
 });
 
-async function shareObject(key) {
-  if (key) currentShareKey = key;
+async function shareObject(key, versionId, bucket) {
+  if (key) { currentShareKey = key; currentShareVersion = versionId || ''; currentShareBucket = bucket || currentBucket; }
   if (!currentShareKey) return;
   const expires = document.getElementById('shareExpires').value || '3600';
   const input = document.getElementById('shareUrl');
   input.value = 'generating...';
   try {
-    const res = await api('GET', '/gos3/admin/presign?bucket=' + encodeURIComponent(currentBucket) +
-      '&object=' + encodeURIComponent(currentShareKey) + '&expires=' + encodeURIComponent(expires));
+    const res = await api('GET', '/gos3/admin/presign?bucket=' + encodeURIComponent(currentShareBucket) +
+      '&object=' + encodeURIComponent(currentShareKey) + '&expires=' + encodeURIComponent(expires) +
+      (currentShareVersion ? '&versionId=' + encodeURIComponent(currentShareVersion) : ''));
     input.value = res.url;
     document.getElementById('shareModal').classList.add('show');
     setTimeout(() => { input.focus(); input.select(); }, 0);
@@ -600,6 +703,8 @@ async function shareObject(key) {
 function closeShare() {
   document.getElementById('shareModal').classList.remove('show');
   currentShareKey = null;
+  currentShareVersion = '';
+  currentShareBucket = null;
 }
 
 async function copyShare() {
@@ -644,42 +749,65 @@ async function loadObjects(reset) {
   // 浏览模式：隐藏元数据搜索的分页与扫描信息
   document.getElementById('catalogMore').style.display = 'none';
   document.getElementById('catalogScan').textContent = '';
-  const p = document.getElementById('prefix').value;
+  const p = document.getElementById('objPrefix').value;
   const d = "/";
   const marker = objMarkers[objPage] || '';
+  // 勾选「历史版本」时走版本列表接口，一次看到同一 key 的所有版本。
+  const allVersions = document.getElementById('objVersions').checked;
   try {
     const res = await api('GET', '/gos3/admin/buckets/' + encodeURIComponent(currentBucket) +
       '/objects?prefix=' + encodeURIComponent(p) + '&delimiter=' + encodeURIComponent(d) +
-      '&marker=' + encodeURIComponent(marker) + '&limit=' + encodeURIComponent(objLimit()));
+      '&marker=' + encodeURIComponent(marker) + '&limit=' + encodeURIComponent(objLimit()) +
+      (allVersions ? '&versions=true' : ''));
     const tb = document.getElementById('objectRows');
     tb.innerHTML = '';
     const prefixes = res.prefixes || [], objects = res.objects || [];
     if (!prefixes.length && !objects.length) {
-      tb.innerHTML = '<tr><td colspan="5" class="empty">no objects</td></tr>';
+      tb.innerHTML = '<tr><td colspan="7" class="empty">no objects</td></tr>';
     }
     prefixes.forEach(pr => {
       const tr = document.createElement('tr');
-      tr.innerHTML = '<td><div class="key">' + ICON_FOLDER + '<span class="pfx">' + esc(pr) + '</span></div></td><td colspan="4" class="muted">prefix</td>';
-      tr.querySelector('.pfx').onclick = () => { document.getElementById('prefix').value = pr; loadObjects(); };
+      tr.innerHTML = '<td><div class="key">' + ICON_FOLDER + '<span class="pfx">' + esc(pr) + '</span></div></td><td colspan="6" class="muted">prefix</td>';
+      tr.querySelector('.pfx').onclick = () => { document.getElementById('objPrefix').value = pr; loadObjects(); };
       tb.appendChild(tr);
     });
-    objects.forEach(o => tb.appendChild(objectRow(o.key, o.size, o.etag, o.modified)));
+    objects.forEach(o => tb.appendChild(objectRow(o.key, o.size, o.etag, o.modified, o.versionId, o.isLatest, o.deleteMarker)));
     objNextMarker = res.nextMarker || '';
     updateObjectPager(prefixes.length + objects.length, !!res.isTruncated);
   } catch (e) { setStatus(String(e.message || e), 'err'); }
 }
 
-function objectRow(key, size, etag, modified) {
+function objectRow(key, size, etag, modified, versionId, isLatest, deleteMarker, bucket) {
   const tr = document.createElement('tr');
-  tr.innerHTML = '<td><div class="key">' + ICON_FILE + '<span>' + esc(key) + '</span></div></td><td>' + fmtSize(size) + '</td><td><code>' + esc(String(etag || '').slice(0, 12)) + '</code></td><td class="muted">' + esc(modified) + '</td>';
+  // 删除标记没有可下载的数据内容，单独标出来，避免和真实版本混淆。
+  const badge = deleteMarker ? '<span class="badge del">delete marker</span>' : '';
+  const latest = isLatest ? '<span class="badge on">latest</span>' : '';
+  // 跨桶检索时对象可能不属于当前选中桶，这里标出来源桶。
+  const b = bucket || currentBucket || '';
+  tr.innerHTML = '<td><div class="key">' + ICON_FILE + '<span>' + esc(key) + '</span></div></td>' +
+    '<td class="muted">' + esc(b) + '</td>' +
+    '<td>' + fmtSize(size) + '</td><td><code>' + esc(String(etag || '').slice(0, 12)) + '</code></td><td class="muted">' + esc(modified) + '</td>' +
+    '<td><code class="ver">' + esc(shortVersion(versionId)) + '</code> ' + badge + latest + '</td>';
   const td = document.createElement('td');
   const box = document.createElement('div'); box.className = 'acts';
-  const dl = document.createElement('button'); dl.className = 'ghost sm'; dl.textContent = 'Download'; dl.onclick = () => downloadObject(key);
-  const sh = document.createElement('button'); sh.className = 'ghost sm'; sh.textContent = 'Share'; sh.onclick = () => shareObject(key);
-  const del = document.createElement('button'); del.className = 'danger sm'; del.textContent = 'Delete'; del.onclick = () => deleteObject(key);
-  box.appendChild(dl); box.appendChild(sh); box.appendChild(del); td.appendChild(box);
+  // 行操作一律作用在该行自己的桶上（跨桶检索时与 currentBucket 可能不同）。
+  if (!deleteMarker) {
+    const dl = document.createElement('button'); dl.className = 'ghost sm'; dl.textContent = 'Download'; dl.onclick = () => downloadObject(key, versionId, bucket);
+    const sh = document.createElement('button'); sh.className = 'ghost sm'; sh.textContent = 'Share'; sh.onclick = () => shareObject(key, versionId, bucket);
+    box.appendChild(dl); box.appendChild(sh);
+  }
+  const del = document.createElement('button'); del.className = 'danger sm'; del.textContent = 'Delete';
+  del.onclick = () => deleteObject(key, versionId, bucket);
+  box.appendChild(del); td.appendChild(box);
   tr.appendChild(td);
   return tr;
+}
+
+// shortVersion 把 32 位十六进制版本号压成可读短码；null 版本保持原样。
+function shortVersion(v) {
+  const s = String(v == null ? '' : v);
+  if (!s || s === 'null') return s || '-';
+  return s.length > 12 ? s.slice(0, 8) + '…' + s.slice(-4) : s;
 }
 
 function loadObjectsNext() {
@@ -708,9 +836,12 @@ async function uploadFiles() {
   loadObjects();
 }
 
-async function downloadObject(key) {
+async function downloadObject(key, versionId, bucket) {
+  const b = bucket || currentBucket;
   try {
-    const res = await fetch('/gos3/admin/buckets/' + encodeURIComponent(currentBucket) + '/objects/' + enc(key), { headers: { Authorization: basic() } });
+    const url = '/gos3/admin/buckets/' + encodeURIComponent(b) + '/objects/' + enc(key) +
+      (versionId ? '?versionId=' + encodeURIComponent(versionId) : '');
+    const res = await fetch(url, { headers: { Authorization: basic() } });
     if (!res.ok) throw new Error('download failed ' + res.status);
     const blob = await res.blob();
     const a = document.createElement('a');
@@ -721,10 +852,18 @@ async function downloadObject(key) {
   } catch (e) { setStatus(String(e.message || e), 'err'); }
 }
 
-async function deleteObject(key) {
+async function deleteObject(key, versionId, bucket) {
+  const b = bucket || currentBucket;
+  // 带 versionId 表示只删该版本，否则是删除当前对象（版本化桶会产生删除标记）。
+  const what = versionId ? 'version ' + shortVersion(versionId) : 'object';
+  if (!confirm('删除 ' + what + ' ' + key + '？')) return;
   try {
-    await api('DELETE', '/gos3/admin/buckets/' + encodeURIComponent(currentBucket) + '/objects/' + enc(key));
-    setStatus('deleted ' + key, 'ok'); loadObjects();
+    const url = '/gos3/admin/buckets/' + encodeURIComponent(b) + '/objects/' + enc(key) +
+      (versionId ? '?versionId=' + encodeURIComponent(versionId) : '');
+    await api('DELETE', url);
+    setStatus('deleted ' + key, 'ok');
+    // 检索结果可能跨桶，删除后按当前视图刷新。
+    if (subRoute === 'meta' && catalogLastQuery) searchObjects(true); else loadObjects();
   } catch (e) { setStatus(String(e.message || e), 'err'); }
 }
 
@@ -737,7 +876,9 @@ function catalogMetaQuery(input, prefix, params) {
 
 function catalogSearchParams() {
   const p = new URLSearchParams();
-  if (currentBucket) p.set('bucket', currentBucket);
+  // bucket 维度来自元数据筛选页的下拉（留空 = 全部桶），与浏览页选中的桶解耦。
+  const bucket = catBucketName();
+  if (bucket) p.set('bucket', bucket);
   const prefix = document.getElementById('prefix').value.trim(); if (prefix) p.set('prefix', prefix);
   const ct = document.getElementById('catContentType').value.trim(); if (ct) p.set('contentType', ct);
   const mult = SIZE_MULT[document.getElementById('catSizeFilterUnit').value] || 1;
@@ -759,7 +900,6 @@ function catalogSearchParams() {
 
 async function searchObjects(first) {
   if (!isRoot) return;
-  if (!currentBucket) { setStatus('先在左侧选择一个 bucket', 'err'); return; }
   try {
     if (first) { catalogNextToken = ''; catalogLastQuery = catalogSearchParams(); }
     if (!catalogLastQuery) catalogLastQuery = catalogSearchParams();
@@ -769,9 +909,9 @@ async function searchObjects(first) {
     const tb = document.getElementById('objectRows');
     if (first) {
       tb.innerHTML = '';
-      if (!(res.docs || []).length) tb.innerHTML = '<tr><td colspan="5" class="empty">没有匹配对象</td></tr>';
+      if (!(res.docs || []).length) tb.innerHTML = '<tr><td colspan="7" class="empty">没有匹配对象</td></tr>';
     }
-    (res.docs || []).forEach(d => tb.appendChild(objectRow(d.key, d.size, d.etag, d.modTime)));
+    (res.docs || []).forEach(d => tb.appendChild(objectRow(d.key, d.size, d.etag, d.modTime, d.versionId, d.isLatest, d.deleteMarker, d.bucket)));
     catalogNextToken = res.nextToken || '';
     document.getElementById('catalogMore').style.display = catalogNextToken ? '' : 'none';
     document.getElementById('catalogScan').textContent = '扫描模式：' + (res.scan || 'n/a') + ' · 扫描 ' + res.scanned + ' 条';
@@ -783,12 +923,16 @@ async function searchObjects(first) {
 }
 
 function resetFilters() {
-  ['catContentType','catMinSize','catMaxSize','catAfter','catBefore','catMeta','catTag'].forEach(id => document.getElementById(id).value = '');
+  ['prefix','catContentType','catMinSize','catMaxSize','catAfter','catBefore','catMeta','catTag'].forEach(id => document.getElementById(id).value = '');
+  document.getElementById('catBucket').value = '';
   document.getElementById('catSizeFilterUnit').value = 'B';
   document.getElementById('catVersions').checked = false; document.getElementById('catDeleteMarkers').checked = false;
+  document.getElementById('objVersions').checked = false;
   catalogNextToken = ''; catalogLastQuery = null;
   document.getElementById('catalogScan').textContent = '';
   document.getElementById('catalogMore').style.display = 'none';
+  // 清除后回到桶列表视图，避免停留在空结果的检索态。
+  if (subRoute === 'meta') subroute(SUB_DEFAULT);
   loadObjects(); // 回到浏览模式
 }
 
@@ -945,7 +1089,7 @@ function applyPolicyToState(policy) {
       const act = String(a).toLowerCase();
       if (act === 's3:listallmybuckets') { document.getElementById('permListAll').checked = true; return; }
       if (act === 's3:createbucket' || act === 's3:deletebucket') { document.getElementById('permBucketAdmin').checked = true; return; }
-      const field = act === 's3:listbucket' ? 'list'
+      const field = act === 's3:listbucket' || act === 's3:listbucketversions' ? 'list'
         : (act === 's3:getobject' || act === 's3:getobjectversion') ? 'read'
         : (act === 's3:putobject' || act === 's3:listmultipartuploadparts') ? 'write'
         : (act === 's3:deleteobject' || act === 's3:abortmultipartupload') ? 'del' : '';
@@ -977,7 +1121,8 @@ function buildPolicy() {
     const objRes = bucketRes + '/*';
     // 列出权限补齐 SDK 建连时的预检动作，否则 GET /bucket?location 等会 403
     if (s.list) {
-      actions.push('s3:ListBucket', 's3:GetBucketLocation', 's3:GetBucketVersioning', 's3:ListBucketMultipartUploads');
+      // ListBucketVersions 让用户能在控制台浏览对象的历史版本。
+      actions.push('s3:ListBucket', 's3:ListBucketVersions', 's3:GetBucketLocation', 's3:GetBucketVersioning', 's3:ListBucketMultipartUploads');
       if (resources.indexOf(bucketRes) < 0) resources.push(bucketRes);
     }
     if (s.read) { actions.push('s3:GetObject'); if (resources.indexOf(objRes) < 0) resources.push(objRes); }
@@ -1077,6 +1222,15 @@ document.getElementById('permBucketAdmin').addEventListener('change', renderPerm
     if (e.key === 'Enter') { e.preventDefault(); connect(); }
   });
 });
+
+// 子路由：hash 变化（前进/后退/直接分享链接）驱动视图切换。
+window.addEventListener('hashchange', () => {
+  const next = subrouteFromHash();
+  if (next !== subRoute) { subRoute = next; applySubRoute(); }
+});
+// 首次进入按 hash 初始化（无 hash 时落到默认子路由）。
+subRoute = subrouteFromHash();
+applySubRoute();
 document.getElementById('user').focus();
 </script>
 </body>

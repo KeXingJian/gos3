@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/kxj/gos3/internal/auth"
@@ -163,6 +164,11 @@ func adminBucketAction(method, rest string, q url.Values) (action, resource stri
 	}
 	if tail == "objects" || tail == "objects/" {
 		if method == http.MethodGet {
+			// 列出历史版本需要单独的 ListBucketVersions 权限，
+			// 避免只有 s3:ListBucket 的用户看到对象的所有版本。
+			if versions, err := strconv.ParseBool(q.Get("versions")); err == nil && versions {
+				return "s3:ListBucketVersions", bucketRes, true
+			}
 			return "s3:ListBucket", bucketRes, true
 		}
 		return "", "", false

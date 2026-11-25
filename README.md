@@ -9,6 +9,7 @@
 ## 特性
 
 - **S3 API 兼容**：桶、对象、分片上传、对象版本化、批量删除、生命周期过期、预签名 URL
+- **默认开启版本控制**：新建 bucket 默认 `Enabled`，覆盖写不会丢旧版本（可用 `-versioning-default` 调整）
 - **SigV4 签名**：请求签名校验 + streaming chunk 解码 + 预签名 GET
 - **多种存储后端**：
   - 单目录文件系统（`store.FS`）
@@ -96,6 +97,7 @@ gos3 help
 | `-advertise` | — | 其他节点访问本节点的 gRPC 地址 |
 | `-peers` | — | 逗号分隔的对端 gRPC 地址（分布式模式） |
 | `-scan-interval` | `1m` | 生命周期扫描间隔 |
+| `-versioning-default` | `Enabled` | 新建 bucket 的默认版本控制状态（`Enabled`/`Suspended`/`Disabled`） |
 | `-catalog` | `false` | 启用元数据索引 |
 | `-catalog-dir` | `<data-dir>/.catalog` | 索引目录 |
 | `-catalog-meta-whitelist` | — | 逗号分隔的 user-meta key（小写、不含 `x-amz-meta-` 前缀） |
@@ -145,6 +147,33 @@ gos3 help
 | `/minio/health/ready` | 就绪探针 |
 | `/minio/health/cluster` | 集群健康详情 |
 
+### 版本控制（默认开启）
+
+新建 bucket 的版本控制状态默认是 `Enabled`，即**默认开启版本控制**：
+
+- 覆盖写同一个 key 会生成新版本，旧版本仍可按 `versionId` 读回，不会因误覆盖丢数据；
+- `PUT`/`GET` 响应带 `x-amz-version-id`，`GET /{bucket}?versions` 列出全部历史版本；
+- 删除对象生成删除标记（delete marker），最新版本不可见但历史版本仍保留，需按版本号永久删除。
+
+用 `-versioning-default` 调整新建 bucket 的默认状态：
+
+```bash
+# 恢复旧行为：新建 bucket 不带版本控制
+./gos3 server -versioning-default Disabled /tmp/gos3-data
+
+# 挂起态：对象用 "null" 版本号并覆盖写，不产生新版本
+./gos3 server -versioning-default Suspended /tmp/gos3-data
+```
+
+单个 bucket 也可以随时改：`PUT /{bucket}?versioning` 传 `Status` 为 `Enabled` / `Suspended`。
+
+端到端校验（对运行中的服务跑一遍 SigV4 签名请求，覆盖建桶、版本状态、覆盖写、
+旧版本回读、删除标记）：
+
+```bash
+node scripts/verify-versioning-default.mjs   # 默认端口 127.0.0.1:19099，按需改脚本里的 HOST
+```
+
 ## 管理接口与控制台
 
 内置 Web 控制台：`http://127.0.0.1:9000/ui`（登录后可视化创建用户、绑定策略、管理桶，预签名 URL 一键生成）。
@@ -164,6 +193,17 @@ GET  /gos3/admin/catalog/status         索引状态（仅 root）
 POST /gos3/admin/catalog/reindex        全量重建索引（仅 root）
      /gos3/admin/buckets...             桶 / 对象管理（按策略授权）
 ```
+
+对象级管理接口支持版本化语义（与 S3 的 `versionId` 一致）：
+
+| 接口 | 参数 | 说明 |
+| --- | --- | --- |
+| `GET /gos3/admin/buckets/{bucket}/objects` | `versions=true` | 列出全部历史版本（含删除标记），需 `s3:ListBucketVersions` |
+| `GET /gos3/admin/buckets/{bucket}/objects/{object}` | `versionId=` | 下载指定版本，不带则取最新版本 |
+| `DELETE /gos3/admin/buckets/{bucket}/objects/{object}` | `versionId=` | 只删指定版本，不带则删当前对象（版本化桶产生删除标记） |
+| `GET /gos3/admin/presign` | `versionId=` | 签发指向指定版本的预签名 URL |
+
+控制台的 Buckets 页勾选「历史版本」即可查看同一 key 的全部版本、逐版本下载 / 分享 / 删除。
 
 ## 可观测性
 

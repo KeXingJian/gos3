@@ -54,6 +54,7 @@ SERVER FLAGS:
   -advertise       gRPC address other nodes use to reach this node
   -peers           comma-separated peer gRPC addresses (distributed mode)
   -catalog         enable metadata catalog/index
+  -versioning-default  default versioning status for new buckets: Enabled|Suspended|Disabled (default "Enabled")
   -catalog-dir     catalog index directory (default <data-dir>/.catalog)
   -catalog-engine  catalog ordered-map engine: lsm (skiplist) or btree (B+ tree)
   -catalog-meta-whitelist  comma-separated user-meta keys to index
@@ -105,6 +106,8 @@ func runServer(args []string) int {
 	fs.StringVar(&cfg.Advertise, "advertise", "", "gRPC address other nodes use to reach this node")
 	fs.DurationVar(&cfg.ScanInterval, "scan-interval", cfg.ScanInterval, "lifecycle scan interval")
 	fs.BoolVar(&cfg.Catalog, "catalog", cfg.Catalog, "enable metadata catalog (index)")
+	// 新建 bucket 的默认版本控制状态：默认 Enabled（默认开启版本控制）。
+	fs.StringVar(&cfg.VersioningDefault, "versioning-default", cfg.VersioningDefault, "default versioning status for new buckets: Enabled|Suspended|Disabled")
 	fs.StringVar(&cfg.CatalogDir, "catalog-dir", "", "catalog index directory (default <data-dir>/.catalog)")
 	fs.StringVar(&cfg.CatalogEngine, "catalog-engine", "lsm", "catalog ordered-map engine: lsm (skiplist) or btree (B+ tree)")
 	fs.StringVar(&cfg.MetricsInfluxURL, "metrics-influx-url", "", "InfluxDB URL for metrics export (empty = disabled)")
@@ -370,11 +373,17 @@ type storeStack struct {
 // buildStore 根据配置选择合适的存储后端，并组装健康探测 + 修复队列。
 func buildStore(cfg config.Config, logger *slog.Logger) (*storeStack, error) {
 	healer := heal.NewQueue(logger)
+	// 新建 bucket 的默认版本控制状态：默认开启版本控制（Enabled）。
+	versioningDefault, err := store.NormalizeVersioning(cfg.VersioningDefault)
+	if err != nil {
+		return nil, fmt.Errorf("invalid -versioning-default %q: %w", cfg.VersioningDefault, err)
+	}
+	storeOpt := store.WithVersioningDefault(versioningDefault)
 	// 未配置 peers：本地模式
 	if len(cfg.Peers) == 0 {
 		// 只有一个数据目录时使用简单的文件系统后端
 		if len(cfg.DataDirs) == 1 {
-			st, err := store.NewFS(cfg.DataDirs[0], logger)
+			st, err := store.NewFS(cfg.DataDirs[0], logger, storeOpt)
 			if err != nil {
 				return nil, err
 			}
@@ -402,7 +411,7 @@ func buildStore(cfg config.Config, logger *slog.Logger) (*storeStack, error) {
 		}
 		// 单机模式：锁退化为进程内互斥，但走同一条代码路径
 		locker := lock.NewSingleNode("local", logger)
-		st, err := store.NewErasure(disks, dataShards, parityShards, logger, locker, healer)
+		st, err := store.NewErasure(disks, dataShards, parityShards, logger, locker, healer, storeOpt)
 		if err != nil {
 			return nil, err
 		}
@@ -445,7 +454,7 @@ func buildStore(cfg config.Config, logger *slog.Logger) (*storeStack, error) {
 	}
 	// 命名空间锁：向集群所有在线节点申请，用于串行化同一 key 的并发写
 	locker := lock.NewDRWMutex(cfg.Advertise, cl.Lockers(), logger)
-	st, err := store.NewErasure(cl.Disks(), dataShards, parityShards, logger, locker, healer)
+	st, err := store.NewErasure(cl.Disks(), dataShards, parityShards, logger, locker, healer, storeOpt)
 	if err != nil {
 		cl.Close()
 		return nil, err

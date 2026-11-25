@@ -31,6 +31,10 @@ type Config struct {
 	ReadHeaderTimeout time.Duration
 	ShutdownTimeout   time.Duration
 
+	// VersioningDefault 是新建 bucket 的默认版本控制状态（默认 Enabled，即默认开启版本控制）。
+	// 取值与 store.Versioning* 一致：Enabled / Suspended / ""（关闭）。
+	VersioningDefault string
+
 	// Catalog 启用元数据索引（默认 false，显式开启）
 	Catalog bool
 	// CatalogDir 索引目录（默认 <主数据目录>/.catalog）
@@ -67,6 +71,9 @@ func Default() Config {
 		ReadHeaderTimeout: 10 * time.Second,
 		ShutdownTimeout:   10 * time.Second,
 		Catalog:           true,
+		// 新建 bucket 默认开启版本控制：对象被覆盖后旧版本仍可回溯，
+		// 避免「误覆盖即丢数据」。需要旧行为时用 -versioning-default 显式关闭。
+		VersioningDefault: "Enabled",
 
 		MetricsInfluxOrg:    envOr("GOS3_INFLUX_ORG", "spring-watch"),
 		MetricsInfluxBucket: envOr("GOS3_INFLUX_BUCKET", "metrics"),

@@ -49,11 +49,14 @@ type Erasure struct {
 	locker       NSLocker
 	healer       *heal.Queue
 	log          *slog.Logger
+	// versioningDefault 是新建 bucket 的默认版本控制状态（默认开启版本控制）。
+	versioningDefault string
 }
 
 // NewErasure 创建纠删码存储后端。locker 为 nil 时退化为「不加锁」并打警告；
 // healer 为 nil 时不启用读修复（读路径仍按 quorum 工作）。
-func NewErasure(disks []disk.Disk, dataShards, parityShards int, log *slog.Logger, locker NSLocker, healer *heal.Queue) (*Erasure, error) {
+// opts 可用于覆盖新建 bucket 的默认版本控制状态。
+func NewErasure(disks []disk.Disk, dataShards, parityShards int, log *slog.Logger, locker NSLocker, healer *heal.Queue, opts ...Option) (*Erasure, error) {
 	if dataShards < 1 || parityShards < 1 {
 		return nil, errors.New("data and parity shards must both be >= 1")
 	}
@@ -68,7 +71,8 @@ func NewErasure(disks []disk.Disk, dataShards, parityShards int, log *slog.Logge
 		log.Warn("[gos3: erasure-locking-disabled]")
 		locker = noopLocker{}
 	}
-	e := &Erasure{disks: disks, encoder: enc, dataShards: dataShards, parityShards: parityShards, locker: locker, healer: healer, log: log}
+	o := newOptions(opts)
+	e := &Erasure{disks: disks, encoder: enc, dataShards: dataShards, parityShards: parityShards, locker: locker, healer: healer, log: log, versioningDefault: o.versioningDefault}
 	ids := make([]string, len(disks))
 	for i, d := range disks {
 		ids[i] = d.ID()
@@ -102,6 +106,8 @@ func (e *Erasure) lockResource(ctx context.Context, resource string) (func(), er
 	return release, nil
 }
 
+// MakeBucket 创建 bucket，并按写法定人数写入默认版本控制配置。
+// 默认开启版本控制，因此新建 bucket 立刻具备版本化语义。
 func (e *Erasure) MakeBucket(ctx context.Context, bucket string) error {
 	if !validBucketName(bucket) {
 		return ErrInvalidBucketName
@@ -134,7 +140,15 @@ func (e *Erasure) MakeBucket(ctx context.Context, bucket string) error {
 		}
 		return fmt.Errorf("%w: make bucket %s (%d/%d created)", ErrWriteQuorum, bucket, created, e.writeQuorum())
 	}
-	e.log.Info("[gos3: erasure-make-bucket]", "bucket", bucket)
+	// 版本控制配置同样按写法定人数落盘：保证各节点读到一致的版本控制状态。
+	// 写失败则回滚已建的目录，保持「MakeBucket 要么成功要么没建」的原子性。
+	if err := e.writeBucketVersioning(ctx, bucket, e.versioningDefault); err != nil {
+		for _, d := range e.disks {
+			_ = d.DeleteDir(ctx, diskBucketMetaDir(bucket))
+		}
+		return err
+	}
+	e.log.Info("[gos3: erasure-make-bucket]", "bucket", bucket, "versioning", e.versioningDefault)
 	return nil
 }
 
@@ -263,31 +277,42 @@ func (e *Erasure) ListBuckets(ctx context.Context) ([]BucketInfo, error) {
 	return buckets, nil
 }
 
+// GetBucketVersioning 读取 bucket 的版本控制状态。
+//
+// 必须按读法定人数归约：只看第一块盘的话，单盘脏数据/旧配置就会决定全局状态
+// （例如某台节点上的残留 "Disabled" 配置会让其它节点误判 bucket 未版本化）。
+// 各盘读到同一状态且达到读法定人数时才采纳；否则按服务端默认状态处理
+// （默认开启版本控制），这也覆盖了「升级前建的旧桶没有配置文件」的情况。
 func (e *Erasure) GetBucketVersioning(ctx context.Context, bucket string) (string, error) {
 	if _, ok, err := e.BucketExists(ctx, bucket); err != nil {
 		return "", err
 	} else if !ok {
 		return "", ErrBucketNotFound
 	}
-	var lastErr error
+	counts := map[string]int{}
 	for _, d := range e.disks {
 		data, err := d.ReadFile(ctx, diskBucketConfigPath(bucket))
-		if errors.Is(err, disk.ErrNotExist) {
-			return VersioningDisabled, nil
-		}
 		if err != nil {
-			lastErr = err
+			// 配置缺失（老 bucket）或盘不可达：都不能作为「已开启」的证据。
 			continue
 		}
 		var cfg fsBucketConfig
-		if json.Unmarshal(data, &cfg) == nil {
-			return cfg.Versioning, nil
+		if json.Unmarshal(data, &cfg) != nil {
+			continue
+		}
+		counts[cfg.Versioning]++
+	}
+	// 选出现次数最多的状态；只有达到读法定人数才认为可信。
+	best, bestCount := VersioningDisabled, 0
+	for status, c := range counts {
+		if c > bestCount || (c == bestCount && status == VersioningEnabled) {
+			best, bestCount = status, c
 		}
 	}
-	if lastErr != nil {
-		return "", lastErr
+	if bestCount < e.readQuorum() {
+		return e.versioningDefault, nil
 	}
-	return VersioningDisabled, nil
+	return best, nil
 }
 
 func (e *Erasure) SetBucketVersioning(ctx context.Context, bucket, status string) error {
@@ -299,6 +324,16 @@ func (e *Erasure) SetBucketVersioning(ctx context.Context, bucket, status string
 	} else if !ok {
 		return ErrBucketNotFound
 	}
+	if err := e.writeBucketVersioning(ctx, bucket, status); err != nil {
+		return err
+	}
+	e.log.Info("[gos3: erasure-set-bucket-versioning]", "bucket", bucket, "status", status)
+	return nil
+}
+
+// writeBucketVersioning 把版本控制配置按写法定人数写到所有盘。
+// 抽出来是为了让 MakeBucket 复用同一套写入与法定人数校验逻辑。
+func (e *Erasure) writeBucketVersioning(ctx context.Context, bucket, status string) error {
 	data, err := json.Marshal(fsBucketConfig{Versioning: status})
 	if err != nil {
 		return err
@@ -312,7 +347,6 @@ func (e *Erasure) SetBucketVersioning(ctx context.Context, bucket, status string
 	if ok < e.writeQuorum() {
 		return fmt.Errorf("%w: versioning %s (%d/%d)", ErrWriteQuorum, bucket, ok, e.writeQuorum())
 	}
-	e.log.Info("[gos3: erasure-set-bucket-versioning]", "bucket", bucket, "status", status)
 	return nil
 }
 
