@@ -232,9 +232,66 @@ func (h *Handler) serveAdminBuckets(w http.ResponseWriter, r *http.Request, rest
 	}
 }
 
+// adminObjectVersions 列出单个对象的所有历史版本（含删除标记）。
+// GET /gos3/admin/versions?bucket=&object=
+// 权限：s3:ListBucketVersions（与 S3 的 ListObjectVersions 一致）
+// 响应：200 JSON {"bucket":"...","object":"...","versions":[{versionId,size,etag,modified,isLatest,deleteMarker}]}
+func (h *Handler) adminObjectVersions(w http.ResponseWriter, r *http.Request, sess adminSession) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	q := r.URL.Query()
+	bucket := q.Get("bucket")
+	object := q.Get("object")
+	if bucket == "" || object == "" {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "bucket and object are required"})
+		return
+	}
+	// 查看历史版本需要 s3:ListBucketVersions，避免只有 s3:ListBucket 的用户翻出旧版本。
+	if !h.IAM.IsAllowed(sess.AccessKey, "s3:ListBucketVersions", "arn:aws:s3:::"+bucket) {
+		h.Logger.Warn("[gos3: admin-versions-denied]", "access-key", sess.AccessKey, "bucket", bucket, "object", object)
+		WriteError(w, r, ErrAccessDenied)
+		return
+	}
+	res, err := h.Store.ListVersionsOfObject(r.Context(), bucket, object)
+	if err != nil {
+		h.writeStoreError(w, r, err)
+		return
+	}
+	type versionView struct {
+		VersionID    string `json:"versionId"`
+		Size         int64  `json:"size"`
+		ETag         string `json:"etag"`
+		Modified     string `json:"modified"`
+		ContentType  string `json:"contentType"`
+		IsLatest     bool   `json:"isLatest"`
+		DeleteMarker bool   `json:"deleteMarker"`
+	}
+	out := struct {
+		Bucket   string        `json:"bucket"`
+		Object   string        `json:"object"`
+		Versions []versionView `json:"versions"`
+	}{Bucket: bucket, Object: object, Versions: make([]versionView, 0, len(res.Versions))}
+	for _, v := range res.Versions {
+		out.Versions = append(out.Versions, versionView{
+			VersionID:    v.VersionID,
+			Size:         v.Size,
+			ETag:         v.ETag,
+			Modified:     v.ModTime.UTC().Format(time.RFC3339),
+			ContentType:  v.ContentType,
+			IsLatest:     v.IsLatest,
+			DeleteMarker: v.DeleteMarker,
+		})
+	}
+	writeJSONStatus(w, http.StatusOK, out)
+}
+
 // adminListVersions 列出 bucket 下对象的所有版本（含删除标记）。
 // GET /gos3/admin/buckets/{bucket}/objects?versions=true
 // 响应：200 JSON {"objects":[{key,size,etag,modified,versionId,isLatest,deleteMarker}], ...}
+// 翻页需同时带上 nextMarker（key 游标）与 nextVersionIdMarker（key 内版本游标），
+// 只给 key 游标会让同一个 key 的其余版本被整段跳过。
 func (h *Handler) adminListVersions(w http.ResponseWriter, r *http.Request, bucket string, opts store.ListOptions) {
 	res, err := h.Store.ListObjectVersions(r.Context(), bucket, opts)
 	if err != nil {
@@ -251,11 +308,12 @@ func (h *Handler) adminListVersions(w http.ResponseWriter, r *http.Request, buck
 		DeleteMarker bool   `json:"deleteMarker"`
 	}
 	out := struct {
-		Objects     []versionView `json:"objects"`
-		Prefixes    []string      `json:"prefixes"`
-		IsTruncated bool          `json:"isTruncated"`
-		NextMarker  string        `json:"nextMarker,omitempty"`
-	}{Objects: []versionView{}, Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextKeyMarker}
+		Objects             []versionView `json:"objects"`
+		Prefixes            []string      `json:"prefixes"`
+		IsTruncated         bool          `json:"isTruncated"`
+		NextMarker          string        `json:"nextMarker,omitempty"`
+		NextVersionIDMarker string        `json:"nextVersionIdMarker,omitempty"`
+	}{Objects: []versionView{}, Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextKeyMarker, NextVersionIDMarker: res.NextVersionIDMarker}
 	for _, v := range res.Versions {
 		out.Objects = append(out.Objects, versionView{
 			Key: v.Name, Size: v.Size, ETag: v.ETag,

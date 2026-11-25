@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -92,5 +93,79 @@ func TestListObjectVersionsKeyMarkerOnly(t *testing.T) {
 	}
 	if len(res.Versions) != 1 || res.Versions[0].Name != "z" {
 		t.Fatalf("versions = %+v, want only 'z'", res.Versions)
+	}
+}
+
+// TestListVersionsOfObject 校验单对象版本列表：只返回该对象自己的版本，
+// 最新版本排在最前并标记 isLatest；删除标记也要带上。
+func TestListVersionsOfObject(t *testing.T) {
+	f := newVersionedFS(t)
+	ctx := context.Background()
+	var want []string
+	for _, body := range []string{"a", "b", "c"} {
+		info, err := f.PutObject(ctx, "bkt", "k", strings.NewReader(body), 1, "text/plain", nil)
+		if err != nil {
+			t.Fatalf("PutObject: %v", err)
+		}
+		want = append(want, info.VersionID)
+	}
+	// 另一个 key 的版本不应出现在结果里。
+	if _, err := f.PutObject(ctx, "bkt", "other", strings.NewReader("o"), 1, "text/plain", nil); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+
+	res, err := f.ListVersionsOfObject(ctx, "bkt", "k")
+	if err != nil {
+		t.Fatalf("ListVersionsOfObject: %v", err)
+	}
+	if len(res.Versions) != 3 {
+		t.Fatalf("versions = %d, want 3: %+v", len(res.Versions), res.Versions)
+	}
+	// 版本按时间倒序：最后写入的版本在最前。
+	if res.Versions[0].VersionID != want[2] {
+		t.Fatalf("first version = %q, want %q", res.Versions[0].VersionID, want[2])
+	}
+	if !res.Versions[0].IsLatest {
+		t.Fatalf("first version should be latest: %+v", res.Versions[0])
+	}
+	for _, v := range res.Versions {
+		if v.Name != "k" {
+			t.Fatalf("unexpected key %q in result", v.Name)
+		}
+	}
+}
+
+// TestListVersionsOfObjectDeleteMarker 校验删除产生的删除标记也出现在版本列表里。
+func TestListVersionsOfObjectDeleteMarker(t *testing.T) {
+	f := newVersionedFS(t)
+	ctx := context.Background()
+	if _, err := f.PutObject(ctx, "bkt", "k", strings.NewReader("a"), 1, "text/plain", nil); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	if _, err := f.DeleteObject(ctx, "bkt", "k", ""); err != nil {
+		t.Fatalf("DeleteObject: %v", err)
+	}
+
+	res, err := f.ListVersionsOfObject(ctx, "bkt", "k")
+	if err != nil {
+		t.Fatalf("ListVersionsOfObject: %v", err)
+	}
+	if len(res.Versions) != 2 {
+		t.Fatalf("versions = %d, want 2: %+v", len(res.Versions), res.Versions)
+	}
+	if !res.Versions[0].DeleteMarker {
+		t.Fatalf("newest version should be a delete marker: %+v", res.Versions[0])
+	}
+	if !res.Versions[0].IsLatest {
+		t.Fatalf("delete marker should be latest: %+v", res.Versions[0])
+	}
+}
+
+// TestListVersionsOfObjectNotFound 校验对象不存在时返回 ErrObjectNotFound。
+func TestListVersionsOfObjectNotFound(t *testing.T) {
+	f := newVersionedFS(t)
+	ctx := context.Background()
+	if _, err := f.ListVersionsOfObject(ctx, "bkt", "missing"); !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("err = %v, want ErrObjectNotFound", err)
 	}
 }

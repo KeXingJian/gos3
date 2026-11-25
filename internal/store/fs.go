@@ -799,6 +799,40 @@ func (f *FS) ListObjectVersions(ctx context.Context, bucket string, opts ListOpt
 	return buildVersionsResult(metas, bucket, opts), nil
 }
 
+// ListVersionsOfObject 列出单个对象的所有版本（含删除标记），按版本时间倒序。
+// 直接读该对象的 sidecar 元数据，不遍历整个 bucket。
+func (f *FS) ListVersionsOfObject(ctx context.Context, bucket, object string) (ListVersionsResult, error) {
+	if !validBucketName(bucket) {
+		return ListVersionsResult{}, ErrInvalidBucketName
+	}
+	if !validObjectName(object) {
+		return ListVersionsResult{}, ErrInvalidObjectName
+	}
+	if _, ok, err := f.BucketExists(ctx, bucket); err != nil {
+		return ListVersionsResult{}, err
+	} else if !ok {
+		return ListVersionsResult{}, ErrBucketNotFound
+	}
+	meta, err := f.readObjectMeta(bucket, object)
+	if err != nil {
+		return ListVersionsResult{}, err
+	}
+	return versionsOfMeta(bucket, object, meta), nil
+}
+
+// versionsOfMeta 把单个对象的 sidecar 元数据转成版本列表。
+// meta.Versions[0] 是最新版本，IsLatest 恒为下标 0。
+func versionsOfMeta(bucket, object string, meta fsMeta) ListVersionsResult {
+	result := ListVersionsResult{Versions: make([]VersionInfo, 0, len(meta.Versions))}
+	for i, v := range meta.Versions {
+		result.Versions = append(result.Versions, VersionInfo{
+			ObjectInfo: v.toInfo(bucket, object),
+			IsLatest:   i == 0,
+		})
+	}
+	return result
+}
+
 func buildVersionsResult(metas []objectMetaEntry, bucket string, opts ListOptions) ListVersionsResult {
 	max := normalizeMaxKeys(opts.MaxKeys)
 	var result ListVersionsResult

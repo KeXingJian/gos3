@@ -160,6 +160,10 @@
   table.perm tbody tr:hover{background:var(--surface-2)}
   .perm-note{margin-top:10px;font-size:12px;color:var(--muted);min-height:18px}
   .perm-others{margin-top:12px;font-size:12.5px;color:var(--muted);display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  /* 版本列表：操作列固定在右侧，版本号用等宽字体便于比对 */
+  table.perm td.ver-cell{white-space:nowrap}
+  table.perm td.ver-cell .acts{display:flex;gap:4px;justify-content:flex-end}
+  .ver-latest{font-weight:600;color:var(--primary)}
   .chip.removable{padding-right:5px}
   .chip.removable button{background:none;border:none;color:inherit;font-size:14px;line-height:1;padding:0 3px;cursor:pointer;opacity:.65}
   .chip.removable button:hover{opacity:1}
@@ -400,6 +404,53 @@
     </div>
   </div>
 </div>
+<div id="versionsModal" class="overlay">
+  <div class="modal wide">
+    <h3>Object versions</h3>
+    <p><b id="verObjectKey"></b> — 该对象的历史版本（最新在前）。删除标记表示对象当时被删除，不含数据内容。</p>
+    <div class="perm-grid">
+      <div class="perm-scroll">
+        <table class="perm">
+          <thead>
+            <tr>
+              <th>Version</th>
+              <th>Size</th>
+              <th>ETag</th>
+              <th>Modified</th>
+              <th class="c">状态</th>
+              <th class="c">操作</th>
+            </tr>
+          </thead>
+          <tbody id="verRows"></tbody>
+        </table>
+      </div>
+    </div>
+    <div id="verNote" class="perm-note"></div>
+    <div class="foot">
+      <button class="ghost" onclick="closeVersions()">Close</button>
+      <button class="btn" onclick="openNewVersion()">新增版本</button>
+    </div>
+  </div>
+</div>
+<div id="newVersionModal" class="overlay">
+  <div class="modal">
+    <h3>New version</h3>
+    <p>为 <b id="nvKey"></b> 上传新内容，生成一个新版本（当前内容保留为历史版本）。</p>
+    <label class="field"><span>选择文件</span>
+      <input id="nvFile" type="file" onchange="nvFileName()">
+    </label>
+    <label class="field"><span>Content-Type</span>
+      <input id="nvContentType" placeholder="例如 image/jpeg（留空按文件类型推断）">
+    </label>
+    <label class="field"><span>User metadata（key=value，多个用 &amp; 分隔）</span>
+      <input id="nvMeta" placeholder="owner=alice&amp;env=prod">
+    </label>
+    <div class="foot">
+      <button class="ghost" onclick="closeNewVersion()">Cancel</button>
+      <button class="btn" onclick="confirmNewVersion()">Upload version</button>
+    </div>
+  </div>
+</div>
 <div id="permModal" class="overlay">
   <div class="modal wide">
     <h3>Permissions</h3>
@@ -444,6 +495,9 @@ let statusTimer = null;
 let objPage = 0;
 let objMarkers = [''];
 let objNextMarker = '';
+// 版本列表翻页时的 key 内版本游标（与 objMarkers 一一对应）。
+let objVersionMarkers = [''];
+let objNextVersionMarker = '';
 
 const TITLES = { buckets:['Buckets','对象浏览 · 元数据筛选'], users:['Users','Identity & access keys'], policies:['Policies','IAM policy documents'] };
 let catalogNextToken = '';
@@ -537,10 +591,13 @@ function basic() {
   return creds ? 'Basic ' + btoa(creds.user + ':' + creds.pass) : '';
 }
 
-async function api(method, path, body, raw) {
+// api 发起管理端请求。raw=true 时 body 原样发送（文件上传），
+// extraHeaders 用于附加 Content-Type / X-Amz-Meta-* 等自定义头。
+async function api(method, path, body, raw, extraHeaders) {
   const headers = {};
   if (creds) headers['Authorization'] = basic();
   if (body && !raw) headers['Content-Type'] = 'application/json';
+  if (extraHeaders) Object.keys(extraHeaders).forEach(k => { headers[k] = extraHeaders[k]; });
   const res = await fetch(path, { method, headers, body });
   if (!res.ok) {
     const t = await res.text();
@@ -745,7 +802,7 @@ function updateObjectPager(count, truncated) {
 
 async function loadObjects(reset) {
   if (!currentBucket) return;
-  if (reset !== false) { objPage = 0; objMarkers = ['']; objNextMarker = ''; }
+  if (reset !== false) { objPage = 0; objMarkers = ['']; objNextMarker = ''; objVersionMarkers = ['']; objNextVersionMarker = ''; }
   // 浏览模式：隐藏元数据搜索的分页与扫描信息
   document.getElementById('catalogMore').style.display = 'none';
   document.getElementById('catalogScan').textContent = '';
@@ -758,6 +815,8 @@ async function loadObjects(reset) {
     const res = await api('GET', '/gos3/admin/buckets/' + encodeURIComponent(currentBucket) +
       '/objects?prefix=' + encodeURIComponent(p) + '&delimiter=' + encodeURIComponent(d) +
       '&marker=' + encodeURIComponent(marker) + '&limit=' + encodeURIComponent(objLimit()) +
+      // 版本翻页要同时带 key 游标与 key 内版本游标，否则同一 key 的其余版本会被跳过。
+      (allVersions && objVersionMarkers[objPage] ? '&versionIdMarker=' + encodeURIComponent(objVersionMarkers[objPage]) : '') +
       (allVersions ? '&versions=true' : ''));
     const tb = document.getElementById('objectRows');
     tb.innerHTML = '';
@@ -773,6 +832,7 @@ async function loadObjects(reset) {
     });
     objects.forEach(o => tb.appendChild(objectRow(o.key, o.size, o.etag, o.modified, o.versionId, o.isLatest, o.deleteMarker)));
     objNextMarker = res.nextMarker || '';
+    objNextVersionMarker = res.nextVersionIdMarker || '';
     updateObjectPager(prefixes.length + objects.length, !!res.isTruncated);
   } catch (e) { setStatus(String(e.message || e), 'err'); }
 }
@@ -796,6 +856,10 @@ function objectRow(key, size, etag, modified, versionId, isLatest, deleteMarker,
     const sh = document.createElement('button'); sh.className = 'ghost sm'; sh.textContent = 'Share'; sh.onclick = () => shareObject(key, versionId, bucket);
     box.appendChild(dl); box.appendChild(sh);
   }
+  // 版本历史：查看该对象的全部历史版本，并在其中新增/删除指定版本。
+  const vs = document.createElement('button'); vs.className = 'ghost sm'; vs.textContent = 'Versions';
+  vs.onclick = () => openVersions(key, bucket);
+  box.appendChild(vs);
   const del = document.createElement('button'); del.className = 'danger sm'; del.textContent = 'Delete';
   del.onclick = () => deleteObject(key, versionId, bucket);
   box.appendChild(del); td.appendChild(box);
@@ -814,6 +878,8 @@ function loadObjectsNext() {
   if (!objNextMarker) return;
   objPage++;
   objMarkers[objPage] = objNextMarker;
+  // 版本游标要跟着页码一起记，否则翻页会漏掉同一 key 的中间版本。
+  objVersionMarkers[objPage] = objNextVersionMarker || '';
   loadObjects(false);
 }
 
@@ -866,6 +932,172 @@ async function deleteObject(key, versionId, bucket) {
     if (subRoute === 'meta' && catalogLastQuery) searchObjects(true); else loadObjects();
   } catch (e) { setStatus(String(e.message || e), 'err'); }
 }
+
+/* ---------- 对象版本：查看历史版本 / 新增版本 / 删除指定版本 ---------- */
+
+// 版本弹窗当前操作的上下文（对象 key 与所属桶）。
+let verCtx = { key: '', bucket: '' };
+// 新增版本弹窗的上下文，与版本弹窗共用同一个对象。
+let nvCtx = { key: '', bucket: '' };
+
+// openVersions 打开对象的历史版本列表。
+async function openVersions(key, bucket) {
+  const b = bucket || currentBucket;
+  if (!b) { setStatus('先选择一个 bucket', 'err'); return; }
+  verCtx = { key, bucket: b };
+  document.getElementById('verObjectKey').textContent = b + '/' + key;
+  const tb = document.getElementById('verRows');
+  tb.innerHTML = '<tr><td colspan="6" class="empty">加载中…</td></tr>';
+  document.getElementById('versionsModal').classList.add('show');
+  try {
+    const res = await api('GET', '/gos3/admin/versions?bucket=' + encodeURIComponent(b) +
+      '&object=' + encodeURIComponent(key));
+    renderVersions(res.versions || []);
+  } catch (e) {
+    tb.innerHTML = '<tr><td colspan="6" class="empty">' + esc(String(e.message || e)) + '</td></tr>';
+    document.getElementById('verNote').textContent = '';
+  }
+}
+
+// renderVersions 渲染版本表格（最新版本在前）。
+function renderVersions(versions) {
+  const tb = document.getElementById('verRows');
+  tb.innerHTML = '';
+  if (!versions.length) {
+    tb.innerHTML = '<tr><td colspan="6" class="empty">该对象没有历史版本</td></tr>';
+    document.getElementById('verNote').textContent = '';
+    return;
+  }
+  versions.forEach(v => {
+    const tr = document.createElement('tr');
+    const verTd = document.createElement('td');
+    verTd.className = 'ver-cell';
+    verTd.innerHTML = '<code class="ver">' + esc(shortVersion(v.versionId)) + '</code>' +
+      (v.isLatest ? ' <span class="badge on">latest</span>' : '');
+    tr.appendChild(verTd);
+
+    const sizeTd = document.createElement('td');
+    sizeTd.textContent = fmtSize(v.size);
+    tr.appendChild(sizeTd);
+
+    const etagTd = document.createElement('td');
+    etagTd.innerHTML = '<code>' + esc(String(v.etag || '').slice(0, 12)) + '</code>';
+    tr.appendChild(etagTd);
+
+    const modTd = document.createElement('td');
+    modTd.className = 'muted';
+    modTd.textContent = v.modified || '-';
+    tr.appendChild(modTd);
+
+    const stTd = document.createElement('td');
+    stTd.className = 'c';
+    stTd.innerHTML = v.deleteMarker
+      ? '<span class="badge del">delete marker</span>'
+      : '<span class="badge">' + esc(v.contentType || 'unknown') + '</span>';
+    tr.appendChild(stTd);
+
+    const actTd = document.createElement('td');
+    actTd.className = 'c';
+    const box = document.createElement('div');
+    box.className = 'acts';
+    if (!v.deleteMarker) {
+      const dl = document.createElement('button'); dl.className = 'ghost sm'; dl.textContent = 'Download';
+      dl.onclick = () => downloadObject(verCtx.key, v.versionId, verCtx.bucket);
+      box.appendChild(dl);
+      const sh = document.createElement('button'); sh.className = 'ghost sm'; sh.textContent = 'Share';
+      sh.onclick = () => shareObject(verCtx.key, v.versionId, verCtx.bucket);
+      box.appendChild(sh);
+    }
+    const del = document.createElement('button'); del.className = 'danger sm'; del.textContent = 'Delete';
+    del.onclick = () => deleteVersion(v.versionId);
+    box.appendChild(del);
+    actTd.appendChild(box);
+    tr.appendChild(actTd);
+
+    tb.appendChild(tr);
+  });
+  document.getElementById('verNote').textContent = '共 ' + versions.length + ' 个版本。';
+}
+
+// deleteVersion 删除指定的历史版本（其余版本保留）。
+async function deleteVersion(versionId) {
+  if (!verCtx.key) return;
+  if (!confirm('删除版本 ' + shortVersion(versionId) + '？该版本的数据将被永久移除。')) return;
+  try {
+    const url = '/gos3/admin/buckets/' + encodeURIComponent(verCtx.bucket) + '/objects/' + enc(verCtx.key) +
+      '?versionId=' + encodeURIComponent(versionId);
+    await api('DELETE', url);
+    setStatus('version deleted', 'ok');
+    await openVersions(verCtx.key, verCtx.bucket);
+    refreshAfterVersionChange();
+  } catch (e) { setStatus(String(e.message || e), 'err'); }
+}
+
+// openNewVersion 打开「新增版本」弹窗，沿用版本弹窗的当前对象。
+function openNewVersion() {
+  if (!verCtx.key) return;
+  nvCtx = { key: verCtx.key, bucket: verCtx.bucket };
+  document.getElementById('nvKey').textContent = nvCtx.bucket + '/' + nvCtx.key;
+  document.getElementById('nvFile').value = '';
+  document.getElementById('nvContentType').value = '';
+  document.getElementById('nvMeta').value = '';
+  document.getElementById('newVersionModal').classList.add('show');
+}
+
+function closeNewVersion() {
+  document.getElementById('newVersionModal').classList.remove('show');
+}
+
+// nvFileName 选好文件后按浏览器推断的类型预填 Content-Type（用户可改）。
+function nvFileName() {
+  const f = document.getElementById('nvFile').files[0];
+  if (!f) return;
+  const ct = document.getElementById('nvContentType');
+  if (!ct.value && f.type) ct.value = f.type;
+}
+
+// confirmNewVersion 上传新内容，生成该对象的新版本。
+async function confirmNewVersion() {
+  const f = document.getElementById('nvFile').files[0];
+  if (!f) { setStatus('请选择要上传的文件', 'err'); return; }
+  const headers = {};
+  const ct = document.getElementById('nvContentType').value.trim();
+  if (ct) headers['Content-Type'] = ct;
+  // User metadata：key=value，多个用 & 分隔。
+  const metaRaw = document.getElementById('nvMeta').value.trim();
+  if (metaRaw) {
+    metaRaw.split('&').forEach(pair => {
+      const i = pair.indexOf('=');
+      if (i <= 0) return;
+      headers['X-Amz-Meta-' + pair.slice(0, i).trim()] = pair.slice(i + 1).trim();
+    });
+  }
+  try {
+    const res = await api('PUT', '/gos3/admin/buckets/' + encodeURIComponent(nvCtx.bucket) +
+      '/objects/' + enc(nvCtx.key), f, true, headers);
+    setStatus('new version uploaded: ' + shortVersion(res.versionId), 'ok');
+    closeNewVersion();
+    await openVersions(nvCtx.key, nvCtx.bucket);
+    refreshAfterVersionChange();
+  } catch (e) { setStatus(String(e.message || e), 'err'); }
+}
+
+// refreshAfterVersionChange 版本变更后刷新当前视图（浏览列表或检索结果）。
+function refreshAfterVersionChange() {
+  if (subRoute === 'meta' && catalogLastQuery) searchObjects(true); else loadObjects();
+}
+
+function closeVersions() {
+  document.getElementById('versionsModal').classList.remove('show');
+  verCtx = { key: '', bucket: '' };
+}
+
+document.getElementById('versionsModal').addEventListener('click', e => {
+  if (e.target.id === 'versionsModal') closeVersions();
+});
+document.getElementById('newVersionModal').addEventListener('click', e => {
+  if (e.target.id === 'newVersionModal') closeNewVersion();
+});
 
 function catalogMetaQuery(input, prefix, params) {
   const s = input.trim(); if (!s) return;

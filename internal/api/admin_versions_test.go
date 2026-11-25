@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -69,9 +70,11 @@ type adminVersionObject struct {
 }
 
 type adminVersionList struct {
-	Objects     []adminVersionObject `json:"objects"`
-	Prefixes    []string             `json:"prefixes"`
-	IsTruncated bool                 `json:"isTruncated"`
+	Objects             []adminVersionObject `json:"objects"`
+	Prefixes            []string             `json:"prefixes"`
+	IsTruncated         bool                 `json:"isTruncated"`
+	NextMarker          string               `json:"nextMarker"`
+	NextVersionIDMarker string               `json:"nextVersionIdMarker"`
 }
 
 // TestAdminListVersions 校验 ?versions=true 时返回同一 key 的全部历史版本，
@@ -112,6 +115,46 @@ func TestAdminListVersions(t *testing.T) {
 	// 最新的版本内容是 v3（2 字节）。
 	if body.Objects[0].Size != 2 {
 		t.Fatalf("latest size = %d, want 2", body.Objects[0].Size)
+	}
+}
+
+// TestAdminListVersionsPagination 校验版本列表翻页不会漏版本：响应里要同时给出
+// key 游标（nextMarker）与 key 内版本游标（nextVersionIdMarker），
+// 前端带着两个游标请求下一页才能拿到同一 key 的其余版本。
+func TestAdminListVersionsPagination(t *testing.T) {
+	st, _ := newVersionedStore(t)
+	h := newVersionAdminHandler(t, st)
+
+	// limit=1 强制截断。
+	rec := doAdmin(h, http.MethodGet, "/gos3/admin/buckets/demo/objects?versions=true&limit=1", "root", "rootpass")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("page1 code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var body adminVersionList
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if !body.IsTruncated {
+		t.Fatalf("page1 should be truncated: %+v", body)
+	}
+
+	// 用响应里的两个游标请求下一页。
+	target := "/gos3/admin/buckets/demo/objects?versions=true&limit=1&marker=" +
+		url.QueryEscape(body.NextMarker) + "&versionIdMarker=" + url.QueryEscape(body.NextVersionIDMarker)
+	rec = doAdmin(h, http.MethodGet, target, "root", "rootpass")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("page2 code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var page2 adminVersionList
+	if err := json.Unmarshal(rec.Body.Bytes(), &page2); err != nil {
+		t.Fatalf("decode page2: %v", err)
+	}
+	if len(page2.Objects) != 1 {
+		t.Fatalf("page2 objects = %d, want 1: %+v", len(page2.Objects), page2.Objects)
+	}
+	// 两页不能出现同一个版本。
+	if page2.Objects[0].VersionID == body.Objects[0].VersionID {
+		t.Fatalf("page2 repeated a version from page1: %+v", page2.Objects[0])
 	}
 }
 

@@ -189,6 +189,11 @@ type Store interface {
 	ListObjects(ctx context.Context, bucket string, opts ListOptions) (ListObjectsResult, error)
 	ListObjectVersions(ctx context.Context, bucket string, opts ListOptions) (ListVersionsResult, error)
 
+	// ListVersionsOfObject 列出单个对象的所有版本（含删除标记），按版本时间倒序。
+	// 与 ListObjectVersions 的区别：后者按 key 分页遍历整个 bucket，
+	// 这里只读一个对象的 sidecar 元数据，供控制台「查看该对象的历史版本」使用。
+	ListVersionsOfObject(ctx context.Context, bucket, object string) (ListVersionsResult, error)
+
 	// WalkVersions 遍历 bucket 下所有对象的所有版本，逐个回调（供元数据索引全量重建）。
 	// 不排序、不分页，返回的是 sidecar 的权威元数据。
 	WalkVersions(ctx context.Context, bucket string, fn func(VersionInfo) error) error
