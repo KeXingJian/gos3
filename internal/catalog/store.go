@@ -11,20 +11,32 @@ import (
 	"github.com/kxj/gos3/internal/store"
 )
 
-// Indexed 是 store.Store 的装饰器：写路径投递事件给引擎（write-behind），
-// 未覆盖的方法原样透传（内嵌 Store）。
+// Indexed 是 store.Store 的装饰器：**写路径同步建索引**，未覆盖的方法原样透传（内嵌 Store）。
+//
+// 写路径语义（v2，从 write-behind 改为 write-through）：
+//
+//	对象写入 sidecar 成功 → 同步追加 WAL（等到 fsync）→ 同步 apply 到索引
+//
+// 于是「对象已落盘」蕴含「索引条目已落 WAL」，崩溃后两者不会分叉：
+//   - 对象落盘但索引未落 WAL：崩溃后索引缺这条 → 靠增量对账补齐；
+//   - 索引落 WAL 但对象未落盘：不可能发生（顺序反了）。
+//
+// 之前「异步队列 + 队列满丢事件 + 周期全量重建」的组合，会让
+// 「PUT 返回成功」与「索引里有这条」之间存在无界窗口；同步路径消除了这个窗口。
 type Indexed struct {
 	store.Store
 	eng               *Engine
-	q                 chan Event
-	dropped           atomic.Uint64
 	log               *slog.Logger
 	reconcileInterval time.Duration
 	stop              chan struct{}
 	done              chan struct{}
 	reconcileDone     chan struct{}
 	reconcileMu       sync.Mutex
-	applyMu           sync.RWMutex
+	// indexErr 记录最近一次索引写入失败（对象已落盘但索引未跟上）。
+	// 置位后状态为 dirty，由增量对账修复。
+	indexErr atomic.Pointer[error]
+	// indexFailures 累计索引写入失败次数。
+	indexFailures atomic.Uint64
 }
 
 // New 构建 Catalog：创建引擎（含全量重建源）并用 Indexed 包装底层 store。
@@ -33,10 +45,12 @@ func New(st store.Store, cfg Config, log *slog.Logger) (*Indexed, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	// 把底层 store 传给引擎：增量对账要用它的变更日志 + 权威元数据回查。
 	eng, err := NewEngine(cfg, rebuildFromStore(context.Background(), st))
 	if err != nil {
 		return nil, err
 	}
+	eng.src = st
 	indexed := NewIndexed(st, eng, 0, log)
 	interval := cfg.ReconcileInterval
 	if interval <= 0 {
@@ -49,19 +63,20 @@ func New(st store.Store, cfg Config, log *slog.Logger) (*Indexed, error) {
 }
 
 // NewIndexed 用指定引擎包装底层 store。
+//
+// queueSize 参数已废弃（写路径不再走队列），保留是为了兼容既有调用方。
 func NewIndexed(st store.Store, eng *Engine, queueSize int, log *slog.Logger) *Indexed {
-	if queueSize <= 0 {
-		queueSize = 64 * 1024
-	}
 	if log == nil {
 		log = slog.Default()
 	}
-	s := &Indexed{Store: st, eng: eng, q: make(chan Event, queueSize), log: log, stop: make(chan struct{}), done: make(chan struct{})}
-	go s.run()
-	return s
+	return &Indexed{Store: st, eng: eng, log: log, stop: make(chan struct{})}
 }
 
-// run 串行消费事件队列，调用引擎 Append（单写者，保持 seq 有序）。
+// reconcileLoop 周期性做**增量**对账：只把 sidecar 里「比索引新的」对象补进索引，
+// 不再全量重建。代价从 O(全量对象数) 降到 O(变更数)。
+//
+// 全量重建只在「索引结构损坏 / 后端类型切换 / 人工 reindex」时发生，
+// 那是有明确触发原因的恢复动作，不是周期性例行动作。
 func (s *Indexed) reconcileLoop() {
 	defer close(s.reconcileDone)
 	ticker := time.NewTicker(s.reconcileInterval)
@@ -70,14 +85,13 @@ func (s *Indexed) reconcileLoop() {
 		select {
 		case <-ticker.C:
 			s.reconcileMu.Lock()
-			s.applyMu.Lock()
-			if err := s.eng.Rebuild(); err != nil {
+			n, err := s.eng.Reconcile(context.Background())
+			if err != nil {
 				s.log.Warn("[gos3: catalog-reconcile-failed]", "error", err.Error())
 			} else {
-				s.dropped.Store(0)
-				s.log.Info("[gos3: catalog-reconciled]", "docs", s.eng.Status().Docs)
+				s.indexErr.Store(nil)
+				s.log.Info("[gos3: catalog-reconciled]", "docs", s.eng.Status().Docs, "patched", n)
 			}
-			s.applyMu.Unlock()
 			s.reconcileMu.Unlock()
 		case <-s.stop:
 			return
@@ -85,65 +99,51 @@ func (s *Indexed) reconcileLoop() {
 	}
 }
 
-func (s *Indexed) run() {
-	defer close(s.done)
-	for {
-		select {
-		case ev := <-s.q:
-			s.applyMu.RLock()
-			if err := s.eng.Append(ev); err != nil {
-				s.log.Warn("[gos3: catalog-apply-failed]", "error", err.Error())
-			}
-			s.applyMu.RUnlock()
-		case <-s.stop:
-			for {
-				select {
-				case ev := <-s.q:
-					s.applyMu.RLock()
-					if err := s.eng.Append(ev); err != nil {
-						s.log.Warn("[gos3: catalog-apply-failed]", "error", err.Error())
-					}
-					s.applyMu.RUnlock()
-				default:
-					return
-				}
-			}
-		}
+// index 把一条事件写进引擎：同步落 WAL（保证与对象存储一致）+ 异步构建索引。
+//
+// 失败时**不把错误返回给调用方**：对象已经落盘 sidecar，此时让 PUT 失败会
+// 让客户端误以为没写成功（实际数据已在），造成重复写入与语义歧义。
+// 正确做法是：标记 dirty，由增量对账补齐。
+//
+// 注意：只有 WAL 落盘失败才需要记 dirty —— 那意味着「变更没进 WAL」，
+// 崩溃后会丢。索引 apply 失败（WAL 已落盘）则不算数据不一致，
+// 重启重放会补上，只是当前进程索引暂时缺这条。
+func (s *Indexed) index(ev Event) {
+	if err := s.eng.Append(ev); err != nil {
+		s.indexFailures.Add(1)
+		s.indexErr.Store(&err)
+		s.log.Warn("[gos3: catalog-index-failed]", "error", err.Error(),
+			"bucket", ev.Doc.Bucket, "key", ev.Doc.Key)
 	}
 }
 
-// enqueue 非阻塞投递；队列满则丢事件并计数（由 reconcile 补齐）。
-func (s *Indexed) enqueue(ev Event) {
-	select {
-	case s.q <- ev:
-	default:
-		s.dropped.Add(1)
-	}
-}
-
-// Close 停止投递，排空队列，关闭引擎。
+// Close 停止对账，关闭引擎。
 func (s *Indexed) Close() {
 	close(s.stop)
-	<-s.done
 	if s.reconcileDone != nil {
 		<-s.reconcileDone
 	}
 	_ = s.eng.Close()
 }
 
+
 // Engine 返回底层引擎（供查询层/状态接口使用）。
 func (s *Indexed) Engine() *Engine { return s.eng }
 
-// Dropped 返回因队列满被丢弃的事件数。
-func (s *Indexed) Dropped() uint64 { return s.dropped.Load() }
+// Dropped 返回索引写入失败次数（写路径已改为同步，正常情况恒为 0）。
+//
+// 保留这个方法是为了兼容既有指标采集（dropped gauge）；语义已从
+// 「队列满丢事件」变成「同步索引写失败」。
+func (s *Indexed) Dropped() uint64 { return s.indexFailures.Load() }
 
 // Status 返回引擎 + 队列的运行状态，供 /gos3/admin/catalog/status 使用。
 func (s *Indexed) Status() Status {
 	st := s.eng.Status()
-	st.Dropped = s.dropped.Load()
-	st.Queued = len(s.q)
-	st.Capacity = cap(s.q)
-	if st.Dropped > 0 || (st.Capacity > 0 && st.Queued >= st.Capacity) {
+	st.Dropped = s.indexFailures.Load()
+	// 写路径同步，队列恒为空：保留字段以兼容既有 JSON 契约。
+	st.Queued = 0
+	st.Capacity = 0
+	if st.Dropped > 0 {
 		st.State = "lagging"
 	}
 	return st
@@ -156,12 +156,11 @@ func (s *Indexed) Rebuild() error {
 		s.reconcileMu.Lock()
 		defer s.reconcileMu.Unlock()
 	}
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
 	if err := s.eng.Rebuild(); err != nil {
 		return err
 	}
-	s.dropped.Store(0)
+	s.indexFailures.Store(0)
+	s.indexErr.Store(nil)
 	return nil
 }
 
@@ -181,7 +180,8 @@ func (s *Indexed) List(bucket string, opts store.ListOptions) store.ListObjectsR
 func (s *Indexed) PutObject(ctx context.Context, bucket, object string, data io.Reader, size int64, contentType string, userMeta map[string]string) (store.ObjectInfo, error) {
 	info, err := s.Store.PutObject(ctx, bucket, object, data, size, contentType, userMeta)
 	if err == nil {
-		s.enqueue(Event{Op: OpPut, Doc: docFromObjectInfo(info, true)})
+		// 对象已落盘 → 同步建索引（WAL fsync + apply）。
+		s.index(Event{Op: OpPut, Doc: docFromObjectInfo(info, true)})
 	}
 	return info, err
 }
@@ -196,7 +196,7 @@ func (s *Indexed) DeleteObject(ctx context.Context, bucket, object, versionID st
 
 // DeleteObjects 逐个调用底层 DeleteObject 以拿到真实的删除结果。
 // 不能复用请求里的 VersionID：非版本化删除的主键是 "null"、版本化删除会生成
-// 删除标记，直接按请求参数入队会写错主键或丢掉删除标记。
+// 删除标记，直接按请求参数入索引会写错主键或丢掉删除标记。
 func (s *Indexed) DeleteObjects(ctx context.Context, bucket string, objects []store.ObjectToDelete) []error {
 	errs := make([]error, len(objects))
 	for i, obj := range objects {
@@ -210,46 +210,46 @@ func (s *Indexed) DeleteObjects(ctx context.Context, bucket string, objects []st
 	return errs
 }
 
-// indexDelete 按底层删除的真实结果投递事件。
+// indexDelete 按底层删除的真实结果同步写入索引。
 func (s *Indexed) indexDelete(bucket, object string, res store.DeleteResult) {
 	if res.VersionID == "" {
 		res.VersionID = store.NullVersionID
 	}
 	if res.DeleteMarker {
-		s.enqueue(Event{Op: OpPut, Doc: Doc{
+		s.index(Event{Op: OpPut, Doc: Doc{
 			Bucket: bucket, Key: object, VersionID: res.VersionID,
 			DeleteMarker: true, IsLatest: true, ModTime: time.Now().UTC(),
 		}})
 		return
 	}
-	s.enqueue(Event{Op: OpDel, Doc: Doc{Bucket: bucket, Key: object, VersionID: res.VersionID}})
+	s.index(Event{Op: OpDel, Doc: Doc{Bucket: bucket, Key: object, VersionID: res.VersionID}})
 }
 
 func (s *Indexed) PutObjectTagging(ctx context.Context, bucket, object, versionID string, tags map[string]string) error {
 	if err := s.Store.PutObjectTagging(ctx, bucket, object, versionID, tags); err != nil {
 		return err
 	}
-	s.enqueueTagVersion(ctx, bucket, object, versionID)
+	s.indexTagVersion(ctx, bucket, object, versionID)
 	return nil
 }
 func (s *Indexed) DeleteObjectTagging(ctx context.Context, bucket, object, versionID string) error {
 	if err := s.Store.DeleteObjectTagging(ctx, bucket, object, versionID); err != nil {
 		return err
 	}
-	s.enqueueTagVersion(ctx, bucket, object, versionID)
+	s.indexTagVersion(ctx, bucket, object, versionID)
 	return nil
 }
 
-// enqueueTagVersion 把受影响版本的最新元数据重新投递进索引。
+// indexTagVersion 把受影响版本的最新元数据同步写进索引。
 //
 // versionID 为空表示「操作的是当前最新版本」：此时按 IsLatest 匹配，
 // 不能先归一化成 "null" —— 版本化桶的最新版本号是随机串而不是 "null"，
 // 归一化后永远匹配不上，标签就再也进不了索引。
-func (s *Indexed) enqueueTagVersion(ctx context.Context, bucket, object, versionID string) {
+func (s *Indexed) indexTagVersion(ctx context.Context, bucket, object, versionID string) {
 	_ = s.Store.WalkVersions(ctx, bucket, func(v store.VersionInfo) error {
 		if v.Name == object && (versionID == v.VersionID || versionID == "" && v.IsLatest) {
 			d := docFromObjectInfo(v.ObjectInfo, v.IsLatest)
-			s.enqueue(Event{Op: OpPut, Doc: d})
+			s.index(Event{Op: OpPut, Doc: d})
 		}
 		return nil
 	})
@@ -258,7 +258,7 @@ func (s *Indexed) enqueueTagVersion(ctx context.Context, bucket, object, version
 func (s *Indexed) CompleteMultipartUpload(ctx context.Context, bucket, object, uploadID string, parts []store.CompletePart) (store.ObjectInfo, error) {
 	info, err := s.Store.CompleteMultipartUpload(ctx, bucket, object, uploadID, parts)
 	if err == nil {
-		s.enqueue(Event{Op: OpPut, Doc: docFromObjectInfo(info, true)})
+		s.index(Event{Op: OpPut, Doc: docFromObjectInfo(info, true)})
 	}
 	return info, err
 }

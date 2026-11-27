@@ -404,7 +404,7 @@ func (ix *memoryIndex) candidates(f Filter, tok *pageToken) (scan string, iter f
 	return "full", scanPrimary(ix.primary, start, nil), true
 }
 
-func scanPrefix(m orderedMap, prefix []byte) func(func(*Doc) bool) {
+func scanPrefix(m ksHandle, prefix []byte) func(func(*Doc) bool) {
 	return func(yield func(*Doc) bool) {
 		x := m.Seek(prefix)
 		defer x.Release()
@@ -416,7 +416,7 @@ func scanPrefix(m orderedMap, prefix []byte) func(func(*Doc) bool) {
 	}
 }
 
-func scanPrimary(m orderedMap, start, prefix []byte) func(func(*Doc) bool) {
+func scanPrimary(m ksHandle, start, prefix []byte) func(func(*Doc) bool) {
 	return func(yield func(*Doc) bool) {
 		x := m.Seek(start)
 		defer x.Release()

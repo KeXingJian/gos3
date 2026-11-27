@@ -9,13 +9,17 @@ import (
 
 const (
 	manifestFileName = "MANIFEST"
-	// schemaVersion=2：重建时按「旧版本先 emit」分配 Seq，修正旧索引里
-	// 同一 key 的 Seq 顺序（最新版本必须 Seq 最大）。旧版本 manifest 会被
-	// 判定为不兼容并触发全量重建，不会带着错误的 Seq 继续服务。
-	schemaVersion = 2
+	// schemaVersion=3：MANIFEST 增加 Files 字段，记录后端已持久化的文件清单
+	// （LSM 的 SSTable 集合 / B+ 树的页文件）。恢复时按清单加载，
+	// 而不是扫描目录——目录里可能有上一次重建遗留的孤儿文件。
+	//
+	// schemaVersion=2 曾修正「重建时按旧版本先 emit 分配 Seq」的 Seq 顺序问题。
+	// 旧版本 manifest 会被判定为不兼容并触发全量重建。
+	schemaVersion = 3
 )
 
-// manifest 是目录下的唯一指针：记录当前 gen、已持久化 seq 与快照信息。
+// manifest 是目录下的唯一指针：记录当前 gen、已持久化 seq、快照与后端文件信息。
+//
 // SnapshotMaxSeq/Docs 仅作状态展示；恢复时以快照 footer 为准。
 type manifest struct {
 	SchemaVersion  int    `json:"schemaVersion"`
@@ -24,6 +28,16 @@ type manifest struct {
 	SnapshotFile   string `json:"snapshotFile,omitempty"`
 	SnapshotDocs   int    `json:"snapshotDocs,omitempty"`
 	SnapshotMaxSeq uint64 `json:"snapshotMaxSeq,omitempty"`
+	// Engine 是写入该 manifest 的后端类型（lsm / btree）。
+	// 恢复时若与当前配置不一致，说明目录被另一种引擎写过 → 触发全量重建。
+	Engine string `json:"engine,omitempty"`
+	// Files 是后端已持久化的文件清单（相对目录名）。
+	// LSM：SSTable 文件列表；B+ 树：页文件名。
+	Files []string `json:"files,omitempty"`
+	// Reconcile 是增量对账状态：已对账到的变更日志 seq 与上次全量校验时间。
+	//
+	// 持久化后，重启不会重复扫描已处理过的增量。
+	Reconcile *reconcileState `json:"reconcile,omitempty"`
 }
 
 func manifestPath(dir string) string {

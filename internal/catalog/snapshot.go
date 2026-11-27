@@ -49,8 +49,11 @@ func writeSnapshotAtomic(dir string, gen uint64, ix *memoryIndex) (docs int, max
 }
 
 // readSnapshot 读取快照文件，重建内存索引。返回索引与快照的 maxSeq。
-// mk 提供 orderedMap 工厂，使快照恢复与运行期使用同一内存有序结构实现。
-func readSnapshot(path string, cfg IndexConfig, mk func() orderedMap) (*memoryIndex, uint64, error) {
+//
+// mk 提供后端工厂，使快照恢复与运行期使用**同一个存储引擎**（LSM 或 B+ 树），
+// 而不是把快照灌进另一种结构——否则恢复后的行为与运行期不一致，
+// 引擎级对照实验的等价性前提就被破坏了。
+func readSnapshot(path string, cfg IndexConfig, mk func() (kvStore, error)) (*memoryIndex, uint64, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, 0, err
@@ -59,7 +62,11 @@ func readSnapshot(path string, cfg IndexConfig, mk func() orderedMap) (*memoryIn
 	if err != nil {
 		return nil, 0, err
 	}
-	ix := newMemoryIndexWith(cfg, mk)
+	store, err := mk()
+	if err != nil {
+		return nil, 0, err
+	}
+	ix := newMemoryIndex(store, cfg)
 	var count uint64
 	rest := records
 	for len(rest) > 0 {

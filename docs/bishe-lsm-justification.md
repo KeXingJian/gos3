@@ -1,7 +1,7 @@
 # 为什么选 LSM 树作为元数据存储引擎核心数据结构（毕设论证）
 
 > 用途：毕设论文 / 答辩的「存储引擎选型」章节素材。
-> 对应实现：internal/catalog/engine（退化 LSM：内存 skip list + WAL + 全量快照）。
+> 对应实现：internal/catalog（LSM 存储引擎：跳表 memtable + WAL + 多层 SSTable + compaction + 布隆过滤器）。
 > 参照案例均已核对官方文档/博客，附链接。
 
 ---
@@ -39,14 +39,36 @@ LSM 的 SSTable 按 key 有序落盘，范围扫描和归并是它的本行。
 不可变 SSTable + WAL 重放 = 恢复就是「重放日志」，语义干净；
 B+ 树要做 redo/undo + 页级一致性，复杂得多。
 
-### 5. 本项目的落点：退化 LSM
+### 5. 本项目的落点：LSM 存储引擎
 
-实现为退化 LSM：memtable（内存 skip list）+ WAL + 单层全量快照（唯一 SSTable），
-没有多级 compaction——因为索引是旁挂派生数据、可全量重建，不需要完整 LSM 的多层设计，
-但保留了「顺序写 + 有序读 + 易恢复」的全部核心收益。
+实现为 LSM 存储引擎：memtable（内存跳表）+ WAL + **多层 SSTable** +
+**compaction** + **布隆过滤器** + 块索引。
+
+> 早期版本是「退化 LSM」（单层全量快照，每次刷盘重写全部数据，
+> 写放大 O(N)）。现已升级为多层结构：
+> memtable 达到阈值刷出增量 SSTable，按层合并，
+> 写放大摊薄到 O(log N) 量级。
 
 理论出处：LSM-Tree 出自 O'Neil、Cheng、Gawlick、O'Neil 1996 年论文
 《The Log-Structured Merge-Tree (LSM-Tree)》。
+
+### 6. 内存表为什么用跳表而不是平衡树
+
+这是 LSM 实现层面的经典问题（Bigtable 论文 §5.1 明确讨论过）：
+
+| 引擎 | memtable 实现 |
+| --- | --- |
+| LevelDB / RocksDB / Pebble / Badger / Cassandra | **跳表** |
+| HBase | `ConcurrentSkipListMap`（跳表） |
+
+原因是**并发控制成本**：跳表插入只改前驱节点的一层指针，无锁 CAS 即可；
+平衡树插入要改父节点的孩子指针，天然需要更细的锁或更复杂的无锁协议。
+
+> 注意不要混淆两个层次：
+> **跳表**是 LSM 的 **memtable**（内存有序表）实现；
+> **B+ 树**是 **SQL 数据库的磁盘页结构**（InnoDB 聚簇索引）。
+> 本项目的 memtable 用跳表（与 Bigtable/HBase/RocksDB 一致），
+> 而引擎级对照实验里的 B+ 树后端是磁盘页式结构 —— 两者不是同一层的东西。
 
 ---
 
@@ -59,6 +81,10 @@ B+ 树要做 redo/undo + 页级一致性，复杂得多。
 | 范围/前缀查询 | 优 | 优 | 不支持 |
 | 崩溃恢复 | 简单（WAL 重放） | 需 redo/undo | 需全量落盘 |
 | 本场景适配 | 写多读少+范围查，最匹配 | 更适合读密集 | 无法满足范围查 |
+
+> 本项目在 `internal/catalog` 里把这两条路线都实现了
+> （LSM 后端 vs B+ 树后端），并用行为等价性测试保证可比，
+> 详见 [catalog-engine-comparison.md](catalog-engine-comparison.md)。
 
 ---
 
@@ -119,6 +145,6 @@ CockroachDB 是分布式数据库，自研 Pebble（纯 Go 的 LSM 引擎）替�
 > LSM 树不是凭空选择——Ceph（分布式对象存储）用 RocksDB 存对象元数据与 bucket 索引，
 > CockroachDB 用纯 Go 的 Pebble 作为存储引擎，说明在「写密集 + 需要有序范围查询」的
 > 对象存储/分布式系统元数据场景里，LSM 树是经大规模生产验证的主流选择；
-> 本项目基于同一理由，实现了一个退化 LSM（memtable + WAL + 单层快照）。
+> 本项目基于同一理由，实现了一个 LSM 存储引擎（memtable + WAL + 多层 SSTable + compaction）。
 
 ---

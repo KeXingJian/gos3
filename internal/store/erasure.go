@@ -51,6 +51,8 @@ type Erasure struct {
 	log          *slog.Logger
 	// versioningDefault 是新建 bucket 的默认版本控制状态（默认开启版本控制）。
 	versioningDefault string
+	// changes 是元数据变更日志（供 Catalog 增量对账）；为 nil 时不记录。
+	changes *ChangeLog
 }
 
 // NewErasure 创建纠删码存储后端。locker 为 nil 时退化为「不加锁」并打警告；
@@ -73,6 +75,15 @@ func NewErasure(disks []disk.Disk, dataShards, parityShards int, log *slog.Logge
 	}
 	o := newOptions(opts)
 	e := &Erasure{disks: disks, encoder: enc, dataShards: dataShards, parityShards: parityShards, locker: locker, healer: healer, log: log, versioningDefault: o.versioningDefault}
+	// 变更日志只写本地节点：它是加速对账的派生数据，不进纠删码布局。
+	// 分布式模式下每个节点各自记录自己发起的变更。
+	if o.changeLogDir != "" {
+		cl, err := NewChangeLog(ChangeLogConfig{Dir: o.changeLogDir, Logger: log})
+		if err != nil {
+			return nil, err
+		}
+		e.changes = cl
+	}
 	ids := make([]string, len(disks))
 	for i, d := range disks {
 		ids[i] = d.ID()
@@ -460,6 +471,7 @@ func (e *Erasure) PutObject(ctx context.Context, bucket, object string, data io.
 	if err != nil {
 		return ObjectInfo{}, err
 	}
+	e.recordChange(ChangePut, bucket, object, info.VersionID, info.Size, info.ETag, info.ModTime)
 	e.log.Info("[gos3: erasure-put-object]", "bucket", bucket, "object", object, "version", versionID, "size", info.Size)
 	// 未开启版本控制时，不向客户端暴露内部使用的 "null" 版本号
 	if state == VersioningDisabled {
@@ -1243,6 +1255,38 @@ func readUploadMetaFromDisk(ctx context.Context, d disk.Disk, bucket, uploadID s
 //   - replaceNull: 是否覆盖已有的 "null" 版本（未开启版本控制时的覆盖语义）
 //
 // 返回：写入成功的对象信息 ObjectInfo。
+// recordChange 把一次元数据变更追加到变更日志（供 Catalog 增量对账）。
+//
+// 失败只记日志不返回错误：变更日志是**加速对账**用的派生数据，
+// 丢了它最坏是下一轮对账退回全量扫描，不影响数据正确性。
+func (e *Erasure) recordChange(op ChangeOp, bucket, object, versionID string, size int64, etag string, modTime time.Time) {
+	if e.changes == nil {
+		return
+	}
+	rec := ChangeRecord{
+		Op:        op,
+		Bucket:    bucket,
+		Key:       object,
+		VersionID: versionID,
+		ModTime:   modTime.UnixNano(),
+		Size:      size,
+		ETag:      etag,
+	}
+	if err := e.changes.Append(rec); err != nil {
+		e.log.Warn("[gos3: changelog-append-failed]", "bucket", bucket, "object", object, "error", err.Error())
+	}
+}
+
+// Changes 返回变更日志（为 nil 表示未启用）。供 Catalog 增量对账使用。
+func (e *Erasure) Changes() *ChangeLog { return e.changes }
+
+// Close 关闭后端持有的变更日志文件句柄。
+func (e *Erasure) Close() error {
+	if e.changes != nil {
+		return e.changes.Close()
+	}
+	return nil
+}
 func (e *Erasure) putBytes(ctx context.Context, bucket, object, versionID string, raw []byte, contentType string, userMeta map[string]string, etag string, replaceNull bool) (ObjectInfo, error) {
 	// 1) 读取该对象的权威元数据（quorum 归约）；不存在则视为新建，用零值 meta 继续
 	meta, err := e.readMetaQuorum(ctx, bucket, object)

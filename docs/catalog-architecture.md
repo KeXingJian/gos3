@@ -76,8 +76,13 @@ flowchart LR
     P -.->|"IsLatest 标志<br/>非 versionID 排序"| L[最新版本判定]
 ```
 
-- 所有索引是**同一个 `omap`（skip list）的实例**，键统一 `[]byte`、NUL 分隔，查询=前缀范围扫描。
+- 所有索引是**同一个有序结构**的实例，键统一 `[]byte`、NUL 分隔，查询=前缀范围扫描。
+  逻辑索引层（`memoryIndex`）与物理存储层（`kvStore`）已分离：
+  LSM 后端用跳表做 memtable，B+ 树后端用页链 —— 详见
+  [catalog-engine-comparison.md](catalog-engine-comparison.md)。
 - 主键与二级索引存的是**同一个 `*Doc` 指针**，不复制；更新时用旧 Doc 反查摘除旧二级条目。
+  注意：磁盘型后端读回的是**解码副本**，改标志位必须重新 upsert 才生效
+  （且二级索引要一起更新，否则查询会按过期标志过滤而漏查）。
 - `IsLatest` 是布尔字段（对应 sidecar `fsMeta.Versions[0]`），versionID 是随机 hex，不能当排序依据。
 
 ---

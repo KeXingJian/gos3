@@ -27,7 +27,8 @@ type omap struct {
 	rnd   *rand.Rand
 }
 
-func newOmap() orderedMap {
+// newOmap 创建跳表有序表。
+func newOmap() *omap {
 	return &omap{
 		head:  &skipNode{next: make([]*skipNode, maxLevel)},
 		level: 1,
@@ -132,13 +133,28 @@ type iter struct {
 func (it *iter) Valid() bool { return it.x != nil }
 
 // Next 前进到下一个元素。
-func (it *iter) Next() { it.x = it.x.next[0] }
+func (it *iter) Next() {
+	if it.x == nil {
+		return
+	}
+	it.x = it.x.next[0]
+}
 
-// Key 返回当前节点的键（只读，勿修改）。
-func (it *iter) Key() []byte { return it.x.key }
+// Key 返回当前节点的键（只读，勿修改）。迭代器已耗尽时返回 nil。
+func (it *iter) Key() []byte {
+	if it.x == nil {
+		return nil
+	}
+	return it.x.key
+}
 
-// Doc 返回当前节点的值。
-func (it *iter) Doc() *Doc { return it.x.doc }
+// Doc 返回当前节点的值。迭代器已耗尽时返回 nil。
+func (it *iter) Doc() *Doc {
+	if it.x == nil {
+		return nil
+	}
+	return it.x.doc
+}
 
 // Release 释放迭代器资源（跳表无底层资源，空实现）。
 func (it *iter) Release() {}

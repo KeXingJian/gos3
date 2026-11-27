@@ -217,14 +217,28 @@ POST /gos3/admin/catalog/reindex        全量重建索引（仅 root）
 `-metrics-influx-org` / `-metrics-influx-bucket` / `-metrics-influx-token` 可显式指定上报目标
 （从 WSL 启动 Windows 二进制时环境变量不会自动透传，实验脚本一律用 flag）。
 
-### LSM（跳表）vs B+ 树对照实验
+### 存储引擎对照实验（LSM vs B+ 树）
+
+比较的是**完整存储引擎**，不是内存表：
+
+| | LSM 后端 | B+ 树后端 |
+|---|---|---|
+| 内存结构 | 跳表 memtable | 页缓存（LRU） |
+| 磁盘结构 | 多层 SSTable | 页链（4KB 定长页） |
+| 合并策略 | compaction（size-tiered） | 页分裂 |
+| 加速结构 | 块索引 + 布隆过滤器 | 页目录 + 页内二分 |
+| 删除语义 | 墓碑 | 物理删除 |
+| 持久化 | WAL + 快照 + MANIFEST | WAL + 快照 + MANIFEST |
+
+两套后端共用同一份 WAL 格式、同一套查询规划与 SQL 子集，
+因此差异可归因到「存储引擎结构」这一个变量上。
 
 ```bash
-# ① 冒烟（1 分钟，验证链路）：每引擎 1 轮
-ROUNDS=2 COUNT=500 CONCURRENCY=4 DURATION=5s SNAP_DOCS=200 ./scripts/run-bench.sh
-
-# ② 论文主证据：进程内微基准（纳秒分辨率，可做显著性检验）
+# ① 论文主证据：进程内微基准（纳秒分辨率，可做显著性检验）
 make bench-unit GO=/mnt/d/.jdks/go1.27.1/bin/go.exe
+
+# ② 冒烟（1 分钟，验证链路）：每引擎 1 轮
+ROUNDS=2 COUNT=500 CONCURRENCY=4 DURATION=5s SNAP_DOCS=200 ./scripts/run-bench.sh
 
 # ③ 正式数据：docker ABBA 多轮（首次需 build，之后 SKIP_BUILD=1 复用）
 docker compose -f docker-compose-bench.yaml --profile lsm --profile btree build
@@ -236,14 +250,15 @@ node scripts/bench-stats.mjs --run-id <run-id> --out report.md
 node scripts/bench-stats.mjs --selftest
 ```
 
-完整参数与判读门槛见
-[docs/lsm-vs-btree-experiment.md §8「怎么开启对照测试」](docs/lsm-vs-btree-experiment.md)。
-
-切换内存有序表：`-catalog-engine lsm|btree`；让快照轮转在实验中触发：`-catalog-snap-docs 20000`；
+切换存储引擎：`-catalog-engine lsm|btree`；让快照轮转在实验中触发：`-catalog-snap-docs 20000`；
 多轮打标：`-metrics-round <run-id>-r<i>`（或环境变量 `GOS3_ROUND`，flag 优先）。
 
-完整的「实验设计 + 结果分析」见
-[docs/lsm-vs-btree-experiment-report.md](docs/lsm-vs-btree-experiment-report.md)。
+**行为等价性是实验前提**：`internal/catalog/engine_equivalence_test.go`
+逐条比对两套引擎的索引状态、恢复结果与查询结果 ——
+只有等价，性能差异才谈得上归因。
+
+完整的「实验设计 + 结构说明 + 局限性」见
+[docs/catalog-engine-comparison.md](docs/catalog-engine-comparison.md)。
 
 ## 元数据索引（Catalog）
 
@@ -336,8 +351,7 @@ scripts/                E2E 验证脚本
 | [docs/catalog-architecture.md](docs/catalog-architecture.md) | 元数据存储引擎架构 |
 | [docs/catalog-storage-engine.md](docs/catalog-storage-engine.md) | 引擎层深挖 |
 | [docs/file-metadata-reference.md](docs/file-metadata-reference.md) | 文件元数据参考 |
-| [docs/lsm-vs-btree-experiment.md](docs/lsm-vs-btree-experiment.md) | LSM（跳表）vs B+ 树对照实验方法与合理性 |
-| [docs/lsm-vs-btree-experiment-report.md](docs/lsm-vs-btree-experiment-report.md) | 对照实验：实验设计与结果分析（论文素材） |
+| [docs/catalog-engine-comparison.md](docs/catalog-engine-comparison.md) | 存储引擎对照：LSM vs B+ 树（结构说明 + 等价性验证 + 局限性） |
 
 ## 测试与验证
 

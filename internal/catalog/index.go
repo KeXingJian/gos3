@@ -29,39 +29,39 @@ func (c *IndexConfig) allowTag(k string) bool {
 	return ok
 }
 
-// memoryIndex 是 Catalog 的内存索引：主键 + 5 个二级索引，全部由 orderedMap 实现。
-// 非并发安全：apply 由单 applier 串行调用（分片内串行）。
+// memoryIndex 是 Catalog 的逻辑索引层：主键 + 5 个二级索引。
 //
-// orderedMap 的工厂在构造时注入：跳表（LSM memtable）或 B+ 树（对照实验）。
+// 它**不再持有任何具体数据结构**——所有有序表的读写都委托给 kvStore 后端。
+// 后端是 LSM（跳表 memtable + SSTable）还是 B+ 树（页式磁盘树），
+// 对本层完全透明：这正是引擎级对照实验得以成立的前提。
+//
+// 非并发安全：apply 由单 applier 串行调用；查询由 Engine 的读锁保护。
 type memoryIndex struct {
-	primary orderedMap // PK：bucket+NUL+key+NUL+versionID
-	ct      orderedMap // bucket+NUL+contentType+NUL+key+NUL+versionID
-	timeIx  orderedMap // bucket+NUL+modTimeNano+NUL+key+NUL+versionID
-	sizeIx  orderedMap // bucket+NUL+sizeBucket+NUL+key+NUL+versionID
-	tagIx   orderedMap // 多值：bucket+NUL+k+NUL+v+NUL+key+NUL+versionID
-	metaIx  orderedMap // 多值：同 tagIx，白名单
+	store  kvStore
+	primary ksHandle // PK：bucket+NUL+key+NUL+versionID
+	ct      ksHandle // bucket+NUL+contentType+NUL+key+NUL+versionID
+	timeIx  ksHandle // bucket+NUL+modTimeNano+NUL+key+NUL+versionID
+	sizeIx  ksHandle // bucket+NUL+sizeBucket+NUL+key+NUL+versionID
+	tagIx   ksHandle // 多值：bucket+NUL+k+NUL+v+NUL+key+NUL+versionID
+	metaIx  ksHandle // 多值：同 tagIx，白名单
 
 	cfg IndexConfig
 
-	// appliedSeq 是本分片已 apply 的最大事件号，用于幂等。
+	// appliedSeq 是已 apply 的最大事件号，用于幂等。
 	// 事件 seq 从 1 开始（sequencer 的 seq=seq++，首个为 1）。
 	appliedSeq uint64
 }
 
-// newMemoryIndex 用默认的跳表实现（LSM memtable）构建索引，供测试与 LSM 引擎使用。
-func newMemoryIndex(cfg IndexConfig) *memoryIndex {
-	return newMemoryIndexWith(cfg, newOmap)
-}
-
-// newMemoryIndexWith 用指定 orderedMap 工厂构建索引（对照实验的注入点）。
-func newMemoryIndexWith(cfg IndexConfig, mk func() orderedMap) *memoryIndex {
+// newMemoryIndex 在给定后端上构建逻辑索引层。
+func newMemoryIndex(store kvStore, cfg IndexConfig) *memoryIndex {
 	return &memoryIndex{
-		primary: mk(),
-		ct:      mk(),
-		timeIx:  mk(),
-		sizeIx:  mk(),
-		tagIx:   mk(),
-		metaIx:  mk(),
+		store:   store,
+		primary: store.ks(KeyPrimary),
+		ct:      store.ks(KeyCT),
+		timeIx:  store.ks(KeyTime),
+		sizeIx:  store.ks(KeySize),
+		tagIx:   store.ks(KeyTag),
+		metaIx:  store.ks(KeyMeta),
 		cfg:     cfg,
 	}
 }
@@ -80,18 +80,59 @@ func (ix *memoryIndex) apply(ev Event) {
 		if d.IsLatest {
 			ix.clearLatest(d.Bucket, d.Key, d.VersionID)
 		}
-		if old, existed := ix.primary.Upsert(pk, d); existed {
+		// 先查旧值再写：磁盘型后端（LSM 的 SSTable / B+ 树的页）在读回时会
+		// **解码出新的 Doc 对象**，Upsert 拿不到旧值；必须显式 Get 才能
+		// 摘掉旧 Doc 对应的二级索引条目（否则旧 contentType 等条目残留，
+		// 查询会命中已经过时的属性）。
+		old, existed := ix.primary.Get(pk)
+		ix.primary.Upsert(pk, d)
+		if existed {
 			ix.removeSecondary(old)
 		}
 		ix.addSecondary(d)
 	case OpDel:
-		if old, existed := ix.primary.Delete(pk); existed {
-			ix.removeSecondary(old)
-			// 删除的是最新版本时，sidecar 会把下一个版本顶成最新；
-			// 索引必须同步提升，否则查询层的 IsLatest 过滤会漏对象。
-			if old.IsLatest {
-				ix.promoteLatest(d.Bucket, d.Key)
-			}
+		old, existed := ix.primary.Get(pk)
+		if !existed {
+			return
+		}
+		ix.primary.Delete(pk)
+		ix.removeSecondary(old)
+		// 删除的是最新版本时，sidecar 会把下一个版本顶成最新；
+		// 索引必须同步提升，否则查询层的 IsLatest 过滤会漏对象。
+		if old.IsLatest {
+			ix.promoteLatest(d.Bucket, d.Key)
+		}
+	}
+}
+
+// setLatest 更新某个版本文档的 IsLatest 标志。
+//
+// 磁盘型后端读回的是**解码副本**，直接改指针不会写回 memtable 也不会落盘，
+// 因此标志变更必须重新 upsert 才生效。
+//
+// 关键：主键与**所有二级索引**都要更新。
+// 二级索引存的是 Doc 指针，若只改主键索引，二级索引里仍是旧 Doc
+// （IsLatest 标志过期）—— 查询走二级索引时按过期标志过滤，
+// 会导致「最新版本」漏查或误查。
+func (ix *memoryIndex) setLatest(d *Doc, latest bool) {
+	if d.IsLatest == latest {
+		return
+	}
+	d.IsLatest = latest
+	ix.primary.Upsert(primaryKey(d.Bucket, d.Key, d.VersionID), d)
+	// 二级索引的键**不含** IsLatest（它不参与键的构成），
+	// 所以键不变，只需把 Doc 指针换掉。
+	ix.ct.Upsert(ctKey(d), d)
+	ix.timeIx.Upsert(timeIndexKey(d), d)
+	ix.sizeIx.Upsert(sizeIndexKey(d), d)
+	for k, v := range d.Tags {
+		if ix.cfg.allowTag(k) {
+			ix.tagIx.Upsert(tagMetaKey(d, k, v), d)
+		}
+	}
+	for k, v := range d.UserMeta {
+		if ix.cfg.allowMeta(k) {
+			ix.metaIx.Upsert(tagMetaKey(d, k, v), d)
 		}
 	}
 }
@@ -102,7 +143,6 @@ func (ix *memoryIndex) promoteLatest(bucket, key string) {
 	prefix := encodeKeys(bucket, key)
 	var latest *Doc
 	it := ix.primary.Seek(prefix)
-	defer it.Release()
 	for it.Valid() && bytes.HasPrefix(it.Key(), prefix) {
 		d := it.Doc()
 		if latest == nil || d.Seq > latest.Seq {
@@ -110,23 +150,33 @@ func (ix *memoryIndex) promoteLatest(bucket, key string) {
 		}
 		it.Next()
 	}
+	it.Release()
+	// 迭代结束后再改写：setLatest 的 Upsert 可能触发页分裂，
+	// 会让正在使用的迭代器失效。
 	if latest != nil {
-		latest.IsLatest = true
+		ix.setLatest(latest, true)
 	}
 }
 
 // clearLatest 把该 key 下除 exceptVersionID 外所有版本的 IsLatest 清掉。
-// IsLatest 不参与任何二级索引键，直接原地改即可。
+// IsLatest 不参与任何二级索引键，因此只需重写主键条目。
+//
+// 注意：**必须先收集再改写**。setLatest 会 Upsert（可能触发 B+ 树的页分裂），
+// 而分裂会让正在使用的迭代器失效 —— 边迭代边改会漏条目。
 func (ix *memoryIndex) clearLatest(bucket, key, exceptVersionID string) {
 	prefix := encodeKeys(bucket, key)
+	var victims []*Doc
 	it := ix.primary.Seek(prefix)
-	defer it.Release()
 	for it.Valid() && bytes.HasPrefix(it.Key(), prefix) {
 		d := it.Doc()
-		if d.VersionID != exceptVersionID {
-			d.IsLatest = false
+		if d.VersionID != exceptVersionID && d.IsLatest {
+			victims = append(victims, d)
 		}
 		it.Next()
+	}
+	it.Release()
+	for _, d := range victims {
+		ix.setLatest(d, false)
 	}
 }
 
@@ -189,6 +239,15 @@ func sizeIndexKey(d *Doc) []byte {
 	return encodeKeys(d.Bucket, sizeBucket(d.Size), d.Key, d.VersionID)
 }
 
+// tagMetaKey 编码 tag / user-meta 二级索引的键。
+//
+// 注意：tag 与 meta 是**两个不同的键空间**（KeyTag / KeyMeta），
+// 但同一份 key 里两者的字段布局完全一样（bucket + k + v + key + versionID）。
+// 因此若不加区分，tag "env=prod" 与 meta "env=prod" 会撞成同一条索引条目，
+// 导致查询命中错对象。
+//
+// 解决办法：把**键空间**作为第一段编进键里（见 internalKey 的物理键前缀）。
+// 本函数只负责键空间**内部**的逻辑键，物理前缀由后端统一加。
 func tagMetaKey(d *Doc, k, v string) []byte {
 	return encodeKeys(d.Bucket, k, v, d.Key, d.VersionID)
 }

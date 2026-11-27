@@ -113,6 +113,8 @@ type FS struct {
 	log  *slog.Logger
 	// versioningDefault 是新建 bucket 的默认版本控制状态（默认开启版本控制）。
 	versioningDefault string
+	// changes 是元数据变更日志（供 Catalog 增量对账）；为 nil 时不记录。
+	changes *ChangeLog
 }
 
 // NewFS 创建文件系统后端。opts 可用于覆盖新建 bucket 的默认版本控制状态。
@@ -129,6 +131,15 @@ func NewFS(root string, log *slog.Logger, opts ...Option) (*FS, error) {
 	}
 	o := newOptions(opts)
 	f := &FS{root: abs, log: log, versioningDefault: o.versioningDefault}
+	// 变更日志放在 <root>/.changelog：与 Catalog 索引同理，是可重建的派生数据，
+	// 不进纠删码布局。
+	if o.changeLogDir != "" {
+		cl, err := NewChangeLog(ChangeLogConfig{Dir: o.changeLogDir, Logger: log})
+		if err != nil {
+			return nil, err
+		}
+		f.changes = cl
+	}
 	log.Info("[gos3: storage-ready]", "root", abs)
 	return f, nil
 }
@@ -431,6 +442,7 @@ func (f *FS) PutObject(ctx context.Context, bucket, object string, data io.Reade
 		return ObjectInfo{}, err
 	}
 	tmpName = ""
+	f.recordChange(ChangePut, bucket, object, version)
 	f.log.Info("[gos3: put-object]", "bucket", bucket, "object", object, "version", versionID, "size", written)
 	if state == VersioningDisabled {
 		version.VersionID = ""
@@ -571,7 +583,11 @@ func (f *FS) PutObjectTagging(ctx context.Context, bucket, object, versionID str
 		return ErrDeleteMarker
 	}
 	meta.Versions[i].Tags = cloneTags(tags)
-	return f.writeObjectMeta(bucket, object, meta)
+	if err := f.writeObjectMeta(bucket, object, meta); err != nil {
+		return err
+	}
+	f.recordChange(ChangePut, bucket, object, meta.Versions[i])
+	return nil
 }
 
 func (f *FS) DeleteObjectTagging(ctx context.Context, bucket, object, versionID string) error {
@@ -650,6 +666,7 @@ func (f *FS) DeleteObject(ctx context.Context, bucket, object, versionID string)
 		} else if err := f.writeObjectMeta(bucket, object, meta); err != nil {
 			return DeleteResult{}, err
 		}
+		f.recordChange(ChangeDel, bucket, object, fsVersion{VersionID: NullVersionID})
 		f.log.Info("[gos3: delete-object]", "bucket", bucket, "object", object)
 		return DeleteResult{VersionID: NullVersionID}, nil
 	}
@@ -676,6 +693,7 @@ func (f *FS) deleteVersion(bucket, object, versionID string) (DeleteResult, erro
 	} else if err := f.writeObjectMeta(bucket, object, meta); err != nil {
 		return DeleteResult{}, err
 	}
+	f.recordChange(ChangeDel, bucket, object, fsVersion{VersionID: versionID})
 	f.log.Info("[gos3: delete-version]", "bucket", bucket, "object", object, "version", versionID)
 	return DeleteResult{VersionID: versionID}, nil
 }
@@ -1150,6 +1168,7 @@ func (f *FS) CompleteMultipartUpload(ctx context.Context, bucket, object, upload
 		return ObjectInfo{}, err
 	}
 	tmpName = ""
+	f.recordChange(ChangePut, bucket, object, version)
 	_ = os.RemoveAll(f.uploadDir(bucket, uploadID))
 	f.log.Info("[gos3: complete-multipart-upload]", "bucket", bucket, "object", object, "version", versionID, "size", total)
 	return version.toInfo(bucket, object), nil
@@ -1344,6 +1363,41 @@ func removeVersion(versions []fsVersion, versionID string) []fsVersion {
 		out = append(out, version)
 	}
 	return out
+}
+
+// recordChange 把一次元数据变更追加到变更日志（供 Catalog 增量对账）。
+//
+// 失败只记日志不返回错误：变更日志是**加速对账**用的派生数据，
+// 丢了它最坏是下一轮对账退回全量扫描，不影响数据正确性。
+func (f *FS) recordChange(op ChangeOp, bucket, object string, v fsVersion) {
+	if f.changes == nil {
+		return
+	}
+	rec := ChangeRecord{
+		Op:        op,
+		Bucket:    bucket,
+		Key:       object,
+		VersionID: v.VersionID,
+		ModTime:   v.ModTime.UnixNano(),
+		Size:      v.Size,
+		ETag:      v.ETag,
+	}
+	if err := f.changes.Append(rec); err != nil {
+		f.log.Warn("[gos3: changelog-append-failed]", "bucket", bucket, "object", object, "error", err.Error())
+	}
+}
+
+// Changes 返回变更日志（为 nil 表示未启用）。供 Catalog 增量对账使用。
+func (f *FS) Changes() *ChangeLog { return f.changes }
+
+// Close 关闭后端持有的变更日志文件句柄。
+//
+// 不关闭的话，Windows 上文件仍被占用，临时目录清理会失败。
+func (f *FS) Close() error {
+	if f.changes != nil {
+		return f.changes.Close()
+	}
+	return nil
 }
 
 // dropVersionMeta 从元数据中摘掉指定版本，并返回被摘掉的版本。

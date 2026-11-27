@@ -56,7 +56,7 @@ SERVER FLAGS:
   -catalog         enable metadata catalog/index
   -versioning-default  default versioning status for new buckets: Enabled|Suspended|Disabled (default "Enabled")
   -catalog-dir     catalog index directory (default <data-dir>/.catalog)
-  -catalog-engine  catalog ordered-map engine: lsm (skiplist) or btree (B+ tree)
+  -catalog-engine  catalog storage engine: lsm (memtable+SSTable+compaction) or btree (paged B+ tree)
   -catalog-meta-whitelist  comma-separated user-meta keys to index
   -catalog-tag-whitelist   comma-separated tag keys to index
   -catalog-reconcile      full sidecar reconcile interval (default 5m)
@@ -109,7 +109,7 @@ func runServer(args []string) int {
 	// 新建 bucket 的默认版本控制状态：默认 Enabled（默认开启版本控制）。
 	fs.StringVar(&cfg.VersioningDefault, "versioning-default", cfg.VersioningDefault, "default versioning status for new buckets: Enabled|Suspended|Disabled")
 	fs.StringVar(&cfg.CatalogDir, "catalog-dir", "", "catalog index directory (default <data-dir>/.catalog)")
-	fs.StringVar(&cfg.CatalogEngine, "catalog-engine", "lsm", "catalog ordered-map engine: lsm (skiplist) or btree (B+ tree)")
+	fs.StringVar(&cfg.CatalogEngine, "catalog-engine", "lsm", "catalog storage engine: lsm (memtable+SSTable+compaction) or btree (paged B+ tree)")
 	fs.StringVar(&cfg.MetricsInfluxURL, "metrics-influx-url", "", "InfluxDB URL for metrics export (empty = disabled)")
 	// org/bucket/token 原本只走环境变量；但从 WSL 启动 Windows 二进制时环境变量
 	// 不会自动透传（需要 WSLENV），导致对照实验的指标静默写进默认 bucket。
@@ -200,6 +200,7 @@ func runServer(args []string) int {
 		}
 		idx, err := catalog.New(st, catalog.Config{
 			Dir:               catDir,
+			Src:               st,
 			Wal:               catalog.WalConfig{Dir: catDir},
 			Index:             catalog.IndexConfig{MetaWhitelist: whitelistSet(cfg.CatalogMetaWhitelist, true), TagWhitelist: whitelistSet(cfg.CatalogTagWhitelist, false)},
 			SnapDocs:          cfg.CatalogSnapDocs,
@@ -379,6 +380,9 @@ func buildStore(cfg config.Config, logger *slog.Logger) (*storeStack, error) {
 		return nil, fmt.Errorf("invalid -versioning-default %q: %w", cfg.VersioningDefault, err)
 	}
 	storeOpt := store.WithVersioningDefault(versioningDefault)
+	// 变更日志目录：与 Catalog 索引目录同级，作为增量对账的数据源。
+	// 放在 data-dir-0 本地，不进纠删码布局（派生数据，可重建）。
+	storeOpt = store.WithChangeLogDir(filepath.Join(cfg.DataDirs[0], ".changelog"))
 	// 未配置 peers：本地模式
 	if len(cfg.Peers) == 0 {
 		// 只有一个数据目录时使用简单的文件系统后端

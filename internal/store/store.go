@@ -53,12 +53,25 @@ type Option func(*options)
 
 type options struct {
 	versioningDefault string
+	// changeLogDir 是元数据变更日志的目录；为空 = 不启用变更日志。
+	//
+	// 变更日志供 Catalog 增量对账使用：有了它，对账只需读增量，
+	// 代价 O(变更数) 而不是 O(对象总数)。
+	changeLogDir string
 }
 
 // WithVersioningDefault 设置新建 bucket 的默认版本控制状态
 // （Enabled / Suspended / Disabled）。不传时使用 DefaultVersioning（默认开启版本控制）。
 func WithVersioningDefault(status string) Option {
 	return func(o *options) { o.versioningDefault = status }
+}
+
+// WithChangeLogDir 启用元数据变更日志，目录为 dir。
+//
+// 变更日志是**派生数据**：它只加速对账，丢失不影响数据正确性
+// （对账会退回全量扫描）。因此它不进纠删码布局，只写本地。
+func WithChangeLogDir(dir string) Option {
+	return func(o *options) { o.changeLogDir = dir }
 }
 
 // newOptions 汇总可选配置，缺省值即 DefaultVersioning。

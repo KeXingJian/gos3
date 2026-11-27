@@ -37,20 +37,33 @@ internal/catalog/
 
 | 标准 LSM 组件 | 本设计对应物 | 说明 |
 | --- | --- | --- |
-| MemTable（写缓冲） | 内存有序索引（skip list） | 最新数据先落内存 |
+| MemTable（写缓冲） | 内存有序索引（skip list），每键空间一个 | 最新数据先落内存 |
 | WAL（写前日志） | wal-<gen>-<seg>.wal | 保证重启不丢已 apply 的写入 |
-| SSTable（落盘有序段） | snap-<gen>.sst 全量快照 | 只有一层，不做多层 |
-| Compaction（合并） | 快照轮转：内存索引刷盘 -> 截断 WAL | 全量重建而非增量归并 |
+| SSTable（落盘有序段） | sst-<gen>-<ks>-<seq>.sst | 不可变有序文件，按键空间分开 |
+| Compaction（合并） | size-tiered：同层文件数超阈值时合并到下一层 | 写放大摊薄 |
+| Block Index（块索引） | 每个 SSTable 一份，常驻内存 | 点查按块二分定位，只读命中块 |
+| Bloom Filter | 每个 SSTable 一份 | 负查询先问过滤器，跳过整个文件 |
+| Level（层） | L0..L6，层容量递增 | 层级数由 `lsmLevelSizes` 控制 |
 
-为什么只有一层、不做多级 compaction / Bloom filter：
+> **本节已按实现更新**：早期版本是「单层全量快照」（退化 LSM），
+> 每次刷盘重写全部数据、写放大 O(N)。现已升级为多层 SSTable + compaction。
 
-1. 索引是旁挂派生数据，随时可全量重建，没有「丢一层就丢数据」的问题——LSM 的多层设计
-   是为「数据本身不可重建」服务的，这里用不上。
-2. 元数据单条体积小（几百字节），全量快照成本可接受；多级归并的复杂度换不来收益。
-3. 写放大已经很可控：写路径是 write-behind + 组提交，快照只在阈值触发。
+为什么需要多层 compaction / Bloom filter：
+
+1. 索引虽是旁挂派生数据，但**对象数量可能到百万级** ——
+   单层全量快照每次刷盘都要重写全部数据，写放大 O(N)，
+   写吞吐会随数据量线性劣化。多层结构把写放大摊薄到 O(log N)。
+2. Bloom filter 直接服务于**负查询**（管理端筛选时大量查询命中为空）——
+   没有它，一次负查询要穿过 memtable + 全部 SSTable，逐个文件做二分查找。
+3. 块索引是必需的：点查若从文件第 0 块线性扫，等于每次 Seek 读整个文件
+   （实测写路径上 122× 的差距，见 [catalog-engine-comparison.md §5.1](catalog-engine-comparison.md)）。
 
 唯一需要 LSM 思路的地方：快照轮转要保证「旧快照 + 未截断 WAL」在任意时刻都能拼出完整状态，
 且切换原子。这就是第 7.3 节的原子切换协议。
+
+> **引擎级对照**：本项目同时实现了 B+ 树后端（页式磁盘树 + 页缓存 + checkpoint），
+> 与本 LSM 后端做**完整存储引擎**层面的对照 ——
+> 详见 [catalog-engine-comparison.md](catalog-engine-comparison.md)。
 
 ---
 
@@ -274,36 +287,83 @@ crc    : u32（对快照文件全部前置字节）
 
 ---
 
-## 6. 写路径（sequencer -> 组提交 WAL -> 分片 apply）
+## 6. 写路径（同步落 WAL -> 异步构建索引）
 
-这是对总体设计 mermaid 的一处细化修正：WAL 必须全局有序（seq 单调），所以只有一个
-WAL 写入者；内存 apply 才按 key 分片并行。总体设计里「worker 直接写 WAL」的简化画法会导致
-多 worker 并发写同一 WAL 时 seq 乱序，这里更正。
+> **v2 修正**：本节语义经过一次重要调整。原设计是「异步 Enqueue + 异步落 WAL +
+> 异步 apply」，全链路没有同步点。现改为「**同步落 WAL** + 异步构建索引」。
+
+### 6.0 为什么 WAL 必须同步、索引可以异步
+
+WAL 在这里的角色不是「加速恢复」，而是**对象存储与索引之间的耐久交接点**。
+
+```
+对象落盘 sidecar  ──同步──▶  WAL 落盘  ──异步──▶  索引 apply
+                            ↑                    ↑
+                     一致性的保证点          只影响可见性
+```
+
+- **WAL 同步**：PUT 返回时，该次变更已 fsync 在 WAL 里。索引可以晚一点建
+  （甚至崩溃后重建），但**变更不会丢** —— 重启时从 WAL 重放即可得到同样的索引状态。
+- **如果 WAL 也异步**：那么「对象已落盘、但变更还没进 WAL」时崩溃，这次变更就
+  **彻底丢了** —— 没有任何地方记着它。索引与对象永久分叉，且这种分叉
+  **无法通过任何对账修复**（对账只能发现「索引缺了什么」，而这里丢的是「变更本身」）。
+- **索引异步**：索引 apply 是纯内存操作，挡在 PUT 关键路径上只会抬高写延迟，
+  对一致性**毫无贡献**（恢复时总是从 WAL 重放）。
+
+一句话：**WAL 同步保证「不丢」，索引异步只影响「何时可见」。**
+
+| 方案 | PUT 返回时变更是否持久 | 崩溃后 | 写延迟 |
+|---|---|---|---|
+| 全异步（原设计） | 否 | 可能永久丢失变更 | 最低 |
+| 全同步 | 是 | 不丢 | 最高（apply 挡路） |
+| **WAL 同步 + 索引异步（本设计）** | **是** | **不丢（重放恢复）** | **低（apply 不挡路）** |
+
+### 6.1 数据流
 
 ```mermaid
 flowchart TD
-    API[api.Handler] -->|非阻塞 Enqueue| RB[ring buffer cap 64k]
-    RB --> SQ["Sequencer x1<br/>分配 seq 原子自增"]
-    SQ --> WB["WAL 缓冲<br/>组提交 K=256 / T=20ms"]
-    WB -->|fsync| WALF[(wal-*.log)]
-    SQ -.->|"route: fnv key % G"| SH["Applier xG<br/>每分片串行"]
-    SH --> IX[(内存索引 memoryIndex)]
-    SH -.->|阈值| SNAP[快照轮转 + 截断 WAL]
+    API["api.Handler<br/>PUT / Delete"] --> ST["store 写 sidecar<br/>对象落盘"]
+    ST --> ENG["Engine.Append<br/>分配 seq"]
+    ENG -->|"同步：等 fsync"| WALF[("WAL 段<br/>wal-gen-num.wal")]
+    ENG -->|异步投递| APQ["apply 队列<br/>cap 64k，满则背压"]
+    APQ --> AP["Applier x1<br/>单线程，严格按 seq 顺序"]
+    AP --> IX[(内存索引)]
+    AP -.->|阈值| SNAP["快照轮转<br/>drain -> 写快照 -> 截断 WAL"]
 ```
 
 各环节的精确语义：
 
-1. Enqueue（装饰器里，非阻塞）：ring.Push(Event)；满则 dropped++、置 lag=dirty，
-   交给 reconcile 补。永不阻塞 PUT。
-2. Sequencer（1 个 goroutine）：从 ring 取事件，ev.Doc.Seq = atomic.AddUint64(&seq,1)，
-   追加进 WAL 缓冲，再按 fnv(ev.Doc.Key) % G 路由到分片 apply 队列。
-   - 关键：先落 WAL 缓冲、再分发 apply，保证任意时刻「WAL 里的 seq 前缀 >= 已 apply 的 seq」。
-   - 可见性先于持久化（apply 不等 fsync）：崩溃丢的尾由第 7 节 reconcile 补，无需每次 PUT 都 fsync。
-3. WAL 组提交（Sequencer 内）：缓冲满 K 条或到 T 时，写文件 + f.Sync()。
-   组提交把每次 PUT 的 fsync 成本摊薄到 K 分之一。
-4. Applier xG：每个分片只处理自己 key 的事件，天然保证同 key 严格按 seq 有序。
-   分片内串行，分片间并行，互不干扰。
+1. **store 写 sidecar**：对象元数据先落盘（这本来就是数据路径）。
+2. **Engine.Append（同步部分）**：
+   - 分配全局单调 seq（持锁，保证 seq 与 WAL 顺序一致）；
+   - `wal.AppendDurable(seq, ev)`：**写缓冲 + 等 fsync**；
+   - 组提交（leader/follower）：并发写请求共享同一次 fsync，
+     N 条并发写通常只产生 1~2 次 fsync，不是 N 次。
+3. **Engine.Append（异步部分）**：把事件投递给 apply 队列。
+   - 队列满时**阻塞**（背压），**不丢事件**。
+   - 丢事件会让一致性依赖对账的及时性，而对账本身可能失败；
+     背压只是让写慢一点。
+4. **Applier x1（单线程）**：串行消费，严格按 seq 顺序 apply。
+   - 单线程保证 apply 顺序 = WAL 顺序，这是恢复重放能复现同一索引状态的前提。
+   - 快照轮转也由 applier 线程触发（此时索引与 WAL 严格对齐）。
 
+### 6.2 快照与 WAL 截断的安全前提
+
+异步 apply 引入了一个必须处理的竞态：
+
+> 快照的内容是「**已 apply** 的索引」，而 WAL 截断删的是「**已落盘** 的记录」。
+> 两者之间若有 gap（记录已落 WAL、但还没 apply 进索引），截断就会把那些记录
+> 永久删掉 —— 它们从未进入快照，也不再存在于 WAL，重启后数据丢失。
+
+因此快照流程强制三步：
+
+1. **drain**：先排空 apply 队列，让索引追上 WAL（`drainApply()`）；
+2. **写快照**：把当前索引落盘；
+3. **截断 WAL**：按**内容**判定（段的 lastSeq <= 快照 maxSeq），
+   而不是按段号 —— 按段号会误删「同段里已落盘但未 apply」的记录。
+
+`drainApply()` 同样是「重建 / 全量对账」的前置条件：否则队列里残留的事件
+会在重建完成后被 apply 到新索引上，把重建结果覆盖掉。
 ### 6.1 apply 伪代码（唯一容易写错的地方）
 
 ~~~go
@@ -366,6 +426,53 @@ func (ix *memoryIndex) apply(ev Event) {
 
 恢复时间 ≈ 快照 decode + 未合并 WAL 重放，秒级（百万 doc 的快照 decode ~1s 内）。
 
+### 7.1.5 增量对账（周期 reconcile 的常态路径）
+
+**问题**：周期性 reconcile 若每次都做全量重建，代价是 O(对象总数)。
+千万级对象下，每轮对账都是分钟级全盘扫描，且随对象数线性劣化 ——
+对象越多，对账越频繁地拖垮存储节点。
+
+**方案**：store 侧维护**变更日志**（changelog），对账只读增量。
+
+```mermaid
+flowchart LR
+    W["store 写元数据<br/>PutObject / DeleteObject"] -->|"追加一条摘要"| CL[("changelog<br/>chg-000000.log")]
+    RC["周期对账<br/>Reconcile()"] -->|"读 seq > 游标"| CL
+    CL -->|"只取变更的 key"| Q["回查 sidecar<br/>StatVersion 拿权威值"]
+    Q -->|"比对：真的变了才写"| IX[(内存索引)]
+    RC -->|"推进游标"| CUR[("MANIFEST<br/>reconcile.changeSeq")]
+```
+
+变更日志记录（每行一条 JSON）：
+
+```json
+{"seq":123,"op":"put","bucket":"b","key":"k","versionId":"v","modTime":1700000000000000000,"size":1024,"etag":"..."}
+```
+
+对账流程（`Engine.reconcileByChangeLog`）：
+
+1. 读变更日志 `seq > 游标` 的增量；
+2. 按 (bucket, key, versionID) 去重，同一对象的多次变更只回查一次；
+3. 对每个 key 回查 sidecar 拿**权威元数据**（quorum 读）；
+4. 与索引里的现有条目比对（ETag/Size/ContentType/ModTime/UserMeta/Tags），
+   **只有真正不同才写进索引**（幂等，不产生重复事件）；
+5. 推进游标并持久化进 MANIFEST（重启不重复扫描）。
+
+**代价**：O(变更数)，**与对象总数无关**。
+
+实测（5000 个对象存量 + 3 个变更）：增量对账耗时 ~340ms，只补 3 条；
+全量重建同规模需遍历 5000 个 sidecar 文件。
+
+**兜底**：
+
+- 变更日志是**派生数据**，可能被删除或截断 —— 此时增量对账会漏变更。
+  因此保留 `reconcileByScan`（扫描式对账）作为兜底：扫描量仍是 O(对象总数)，
+  但只补差异。变更日志可用时走增量，不可用时走扫描。
+- 全量重建只在有明确触发原因时发生（索引结构损坏 / 后端类型切换 / 人工 reindex），
+  不是周期性例行动作。
+
+**为什么变更日志只写本地、不进纠删码布局**：它是加速对账用的派生数据，
+冗余成本不划算；分布式模式下每个节点各自记录自己发起的变更。
 ### 7.2 全量重建（以 sidecar 为唯一真相）
 
 ~~~go
@@ -465,18 +572,29 @@ Index（内存索引接口，供 query.go 用）与 Engine 分离：query 层只
 ~~~
 internal/catalog/
   doc.go          # Doc / Key / Event / 键编码函数（primaryKey、各二级键）
-  engine/
-    omap.go       # skip list 有序 map + 迭代器
-    index.go      # memoryIndex：apply / clearLatest / addSecondary / removeSecondary
-    codec.go      # Doc / WAL / 快照 的二进制编码 + crc
-    wal.go        # 段管理：Append / groupCommit / Seal / 截断
-    snapshot.go   # 快照写读 + 原子切换协议
-    manifest.go   # MANIFEST 读写（复用 writeJSONFile 的原子写思路）
-    engine.go     # Engine 接口 + 实现（sequencer/worker 编排、Recover、Status）
-    dump.go       # cat dump：二进制 -> JSON 调试输出
+  backend.go      # kvStore 抽象（引擎级对照的自变量）+ Keyspace 定义
+  lsm_store.go    # LSM 后端：跳表 memtable + 多层 SSTable + compaction + 块索引 + 墓碑
+  btree_store.go  # B+ 树后端：页链 + 页目录 + 页缓存(LRU) + checkpoint + 页分裂
+  bloom.go        # 布隆过滤器
+  mem_store.go    # 纯内存后端（仅单元测试用，不参与对照实验）
+  omap.go         # skip list 有序 map + 迭代器（LSM 的 memtable 实现）
+  ordered.go      # orderedMap / iterator 接口
+  index.go        # memoryIndex：apply / clearLatest / addSecondary / removeSecondary
+  codec.go        # Doc / WAL / 快照 的二进制编码 + crc
+  wal.go          # 段式 WAL：Append / 组提交 / Seal / 截断
+  snapshot.go     # 快照写读 + 原子切换协议
+  manifest.go     # MANIFEST 读写（tmp+rename 原子写）
+  engine.go       # Engine：seq 分配 + WAL + 快照 + 恢复 + 重建编排
+  reconcile.go    # 增量对账（基于变更日志，代价 O(变更数)）
   store.go        # Indexed 装饰器（产生 Event，调 engine.Append）
-  query.go / sql.go / api.go   # 非本文范围
+  query.go / sql.go / list.go   # 非本文范围
+  engine_equivalence_test.go    # 两套引擎的行为等价性（对照实验的前提）
+  bench_test.go   # 引擎级微基准
 ~~~
+
+> **分层约束（本文最重要的设计约束）**：引擎层（engine.go / 后端 / WAL / 快照）
+> 不依赖 query/sql/api，可独立单测、独立做 crash 测试。
+> 逻辑索引层（index.go）不依赖任何具体存储结构，只依赖 `kvStore` 接口。
 
 ---
 

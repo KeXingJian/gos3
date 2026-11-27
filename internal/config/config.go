@@ -39,7 +39,9 @@ type Config struct {
 	Catalog bool
 	// CatalogDir 索引目录（默认 <主数据目录>/.catalog）
 	CatalogDir string
-	// CatalogEngine 内存有序结构实现："" / "lsm"（默认，跳表）或 "btree"（B+ 树）。
+	// CatalogEngine 存储引擎实现（引擎级对照实验的自变量）：
+	// "" / "lsm"（默认，LSM：跳表 memtable + 多层 SSTable + compaction + 布隆过滤器）
+	// 或 "btree"（B+ 树：页式磁盘树 + 页缓存 + checkpoint）。
 	CatalogEngine string
 	// CatalogMetaWhitelist 允许建二级索引的 user-meta key（小写、不含 x-amz-meta- 前缀）
 	CatalogMetaWhitelist []string

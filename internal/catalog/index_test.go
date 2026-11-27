@@ -28,8 +28,13 @@ func mkDoc(bucket, key, versionID string, seq uint64) Doc {
 	}
 }
 
+// newTestIndex 在内存后端上构建逻辑索引层（单元测试用）。
+func newTestIndex(cfg IndexConfig) *memoryIndex {
+	return newMemoryIndex(newMemStore(), cfg)
+}
+
 func TestApplyPutPopulatesIndexes(t *testing.T) {
-	ix := newMemoryIndex(testIndexCfg())
+	ix := newTestIndex(testIndexCfg())
 	d := mkDoc("b", "k", "v1", 1)
 	d.UserMeta = map[string]string{"x-amz-meta-owner": "alice", "x-amz-meta-nope": "x"}
 	d.Tags = map[string]string{"env": "prod", "other": "y"}
@@ -51,7 +56,7 @@ func TestApplyPutPopulatesIndexes(t *testing.T) {
 }
 
 func TestApplyIdempotentReplay(t *testing.T) {
-	ix := newMemoryIndex(IndexConfig{})
+	ix := newTestIndex(IndexConfig{})
 	d := mkDoc("b", "k", "v1", 1)
 	ix.apply(Event{Op: OpPut, Doc: d})
 	ix.apply(Event{Op: OpPut, Doc: d}) // 重放，应被跳过
@@ -68,7 +73,7 @@ func TestApplyIdempotentReplay(t *testing.T) {
 }
 
 func TestApplyOverwriteSameVersion(t *testing.T) {
-	ix := newMemoryIndex(IndexConfig{})
+	ix := newTestIndex(IndexConfig{})
 	d1 := mkDoc("b", "k", "null", 1) // content-type image/jpeg, size 100
 	ix.apply(Event{Op: OpPut, Doc: d1})
 	d2 := mkDoc("b", "k", "null", 2)
@@ -91,7 +96,7 @@ func TestApplyOverwriteSameVersion(t *testing.T) {
 }
 
 func TestApplyDelete(t *testing.T) {
-	ix := newMemoryIndex(testIndexCfg())
+	ix := newTestIndex(testIndexCfg())
 	d := mkDoc("b", "k", "v1", 1)
 	d.UserMeta = map[string]string{"x-amz-meta-owner": "alice"}
 	d.Tags = map[string]string{"env": "prod"}
@@ -106,7 +111,7 @@ func TestApplyDelete(t *testing.T) {
 }
 
 func TestClearLatestOnNewVersion(t *testing.T) {
-	ix := newMemoryIndex(IndexConfig{})
+	ix := newTestIndex(IndexConfig{})
 	ix.apply(Event{Op: OpPut, Doc: mkDoc("b", "k", "v1", 1)})
 	ix.apply(Event{Op: OpPut, Doc: mkDoc("b", "k", "v2", 2)})
 
@@ -122,7 +127,7 @@ func TestClearLatestOnNewVersion(t *testing.T) {
 
 // TestDeleteLatestPromotesPrevious 删除最新版本后，索引应把上一个版本顶成最新。
 func TestDeleteLatestPromotesPrevious(t *testing.T) {
-	ix := newMemoryIndex(IndexConfig{})
+	ix := newTestIndex(IndexConfig{})
 	ix.apply(Event{Op: OpPut, Doc: mkDoc("b", "k", "v1", 1)})
 	ix.apply(Event{Op: OpPut, Doc: mkDoc("b", "k", "v2", 2)})
 	ix.apply(Event{Op: OpDel, Doc: Doc{Bucket: "b", Key: "k", VersionID: "v2", Seq: 3}})
@@ -142,7 +147,7 @@ func TestDeleteLatestPromotesPrevious(t *testing.T) {
 // TestDeleteLatestMarkerPromotesPreviousMarker 删除最新删除标记后，
 // 前一个删除标记应重新成为最新（对象仍然处于已删除状态）。
 func TestDeleteLatestMarkerPromotesPreviousMarker(t *testing.T) {
-	ix := newMemoryIndex(IndexConfig{})
+	ix := newTestIndex(IndexConfig{})
 	ix.apply(Event{Op: OpPut, Doc: mkDoc("b", "k", "v1", 1)})
 	m1 := mkDoc("b", "k", "dm1", 2)
 	m1.DeleteMarker = true
@@ -162,7 +167,7 @@ func TestDeleteLatestMarkerPromotesPreviousMarker(t *testing.T) {
 }
 
 func TestDeleteMarkerClearsLatest(t *testing.T) {
-	ix := newMemoryIndex(IndexConfig{})
+	ix := newTestIndex(IndexConfig{})
 	ix.apply(Event{Op: OpPut, Doc: mkDoc("b", "k", "v1", 1)})
 	m := mkDoc("b", "k", "dm1", 2)
 	m.DeleteMarker = true
@@ -180,7 +185,7 @@ func TestDeleteMarkerClearsLatest(t *testing.T) {
 }
 
 func TestSecondaryIndexUpdateOnOverwrite(t *testing.T) {
-	ix := newMemoryIndex(testIndexCfg())
+	ix := newTestIndex(testIndexCfg())
 	d1 := mkDoc("b", "k", "null", 1)
 	d1.Tags = map[string]string{"env": "prod"}
 	ix.apply(Event{Op: OpPut, Doc: d1})
@@ -214,7 +219,7 @@ func TestSizeBucket(t *testing.T) {
 }
 
 func TestTimeIndexOrder(t *testing.T) {
-	ix := newMemoryIndex(IndexConfig{})
+	ix := newTestIndex(IndexConfig{})
 	nanos := []int64{300, 100, 200}
 	for i, n := range nanos {
 		d := mkDoc("b", fmt.Sprintf("k%d", i), "v", uint64(i+1))

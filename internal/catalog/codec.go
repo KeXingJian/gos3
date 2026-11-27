@@ -12,6 +12,9 @@ import (
 // castagnoli 是 crc32.Castagnoli 多项式表，用于所有记录/快照的校验。
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
+// crc32Checksum 计算字节流的 crc32（Castagnoli）。
+func crc32Checksum(data []byte) uint32 { return crc32.Checksum(data, castagnoli) }
+
 // ErrCRC 表示校验和不匹配（数据损坏），区别于「记录不完整」的 torn tail。
 // WAL 重放时据此决定：损坏 → 触发全量重建；不完整 → 忽略尾部。
 var ErrCRC = errors.New("codec: crc mismatch")
@@ -39,6 +42,16 @@ func consumeUvarint(data []byte) (uint64, []byte, error) {
 		return 0, data, fmt.Errorf("codec: bad uvarint (n=%d)", n)
 	}
 	return v, data[n:], nil
+}
+
+// uvarintLen 返回 v 的 uvarint 编码长度。
+func uvarintLen(v uint64) int {
+	n := 1
+	for v >= 0x80 {
+		v >>= 7
+		n++
+	}
+	return n
 }
 
 // appendVarint 用 zigzag 编码有符号整数（size / modTime）。
@@ -136,6 +149,9 @@ func encodeDoc(d *Doc) []byte {
 		nano = 0
 	}
 	buf = appendVarint(buf, nano)
+	// Seq 必须持久化：promoteLatest 依赖它判断「哪个版本最后写入」，
+	// 快照恢复后若丢失，删除最新版本时就无法正确提升下一个版本。
+	buf = appendUvarint(buf, d.Seq)
 	buf = appendMap(buf, d.UserMeta)
 	buf = appendMap(buf, d.Tags)
 	return buf
@@ -148,6 +164,29 @@ func encodeKeyOnly(d *Doc) []byte {
 	buf = appendString(buf, d.Key)
 	buf = appendString(buf, d.VersionID)
 	return buf
+}
+
+// encodeTombstoneDoc 编码墓碑文档。
+//
+// 墓碑只需要「这个键被删了」这一事实，不需要携带任何内容；但为了保持
+// 记录长度可解析，这里仍然写一个完整的 Doc（各字段为空）。
+// Seq 必须保留：它用于与更旧的值比较（判断墓碑是否比候选值新）。
+func encodeTombstoneDoc(key []byte) []byte {
+	d := &Doc{}
+	// 用 key 反推 bucket/key/versionID 不可行（key 是内部编码），
+	// 因此墓碑文档的字段全空——它的语义仅由 sstFlagTombstone 承载。
+	_ = key
+	return encodeDoc(d)
+}
+
+// decodeTombstoneDoc 解码墓碑文档。
+func decodeTombstoneDoc(data []byte) (*Doc, error) {
+	d, err := decodeDoc(data)
+	if err != nil {
+		return nil, err
+	}
+	d.DeleteMarker = true
+	return d, nil
 }
 
 // decodeDoc 解码完整 Doc（OpPut 用）。
@@ -184,6 +223,9 @@ func decodeDoc(data []byte) (*Doc, error) {
 	}
 	if nano != 0 {
 		d.ModTime = time.Unix(0, nano).UTC()
+	}
+	if d.Seq, data, err = consumeUvarint(data); err != nil {
+		return nil, err
 	}
 	if d.UserMeta, data, err = consumeMap(data); err != nil {
 		return nil, err

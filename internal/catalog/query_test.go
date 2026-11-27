@@ -10,7 +10,7 @@ import (
 // queryIndex 构造一个带白名单的索引，供查询测试复用。
 func queryIndex(t *testing.T) *memoryIndex {
 	t.Helper()
-	ix := newMemoryIndex(IndexConfig{
+	ix := newTestIndex(IndexConfig{
 		MetaWhitelist: map[string]struct{}{"owner": {}},
 		TagWhitelist:  map[string]struct{}{"env": {}},
 	})
@@ -148,7 +148,7 @@ func TestSearchFilters(t *testing.T) {
 }
 
 func TestSearchPagination(t *testing.T) {
-	ix := newMemoryIndex(IndexConfig{})
+	ix := newTestIndex(IndexConfig{})
 	for i := 0; i < 5; i++ {
 		d := Doc{
 			Bucket: "b", Key: fmt.Sprintf("k%d", i), VersionID: "null", IsLatest: true,
@@ -253,6 +253,9 @@ func TestEngineSearchAndStatus(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
+	// 索引是**异步**构建的（WAL 同步才是一致性保证点），
+	// 所以查询前先等 apply 追平。
+	e.WaitApplied(1)
 	res, err := e.Search(Filter{Bucket: "b"})
 	if err != nil {
 		t.Fatal(err)

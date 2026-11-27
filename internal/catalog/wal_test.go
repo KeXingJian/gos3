@@ -53,7 +53,8 @@ func TestWalSealRotation(t *testing.T) {
 	cfg := WalConfig{Dir: dir, SyncEvery: 1, SegDocs: 3}
 	w, _ := NewWal(dir, 1, cfg)
 	for i := 0; i < 10; i++ {
-		w.Append(uint64(i+1), Event{Op: OpPut, Doc: Doc{Bucket: "b", Key: "k", VersionID: fmt.Sprintf("v%d", i)}})
+		// 用 AppendDurable：段封口（滚动新段）发生在持久化路径上。
+		w.AppendDurable(uint64(i+1), Event{Op: OpPut, Doc: Doc{Bucket: "b", Key: "k", VersionID: fmt.Sprintf("v%d", i)}})
 	}
 	w.Close()
 	if len(w.Segments()) < 3 {
@@ -73,11 +74,13 @@ func TestWalTruncate(t *testing.T) {
 	cfg := WalConfig{Dir: dir, SyncEvery: 1, SegDocs: 2}
 	w, _ := NewWal(dir, 1, cfg)
 	for i := 0; i < 6; i++ {
-		w.Append(uint64(i+1), Event{Op: OpPut, Doc: Doc{Bucket: "b", Key: "k", VersionID: fmt.Sprintf("v%d", i)}})
+		w.AppendDurable(uint64(i+1), Event{Op: OpPut, Doc: Doc{Bucket: "b", Key: "k", VersionID: fmt.Sprintf("v%d", i)}})
 	}
 	w.Close()
 	before := len(w.Segments())
-	if err := w.Truncate(4); err != nil {
+	// 新的截断语义按**段号**回收（跨进程重启也成立）：
+	// 段号 < num 的段一定在快照点之前封口，内容已被快照覆盖。
+	if err := w.TruncateBelow(w.CurNum()); err != nil {
 		t.Fatal(err)
 	}
 	if len(w.Segments()) >= before {

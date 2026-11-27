@@ -85,7 +85,7 @@ func sign(n int) int {
 // TestSearchIndexFastPathPagination 验证走二级索引（contentType）时，
 // 快路径的分页结果与「全量物化 + 排序」的语义一致：按主键升序、不重不漏。
 func TestSearchIndexFastPathPagination(t *testing.T) {
-	ix := newMemoryIndex(IndexConfig{})
+	ix := newTestIndex(IndexConfig{})
 	base := time.Unix(1700000000, 0).UTC()
 	// 故意让 key 顺序与插入顺序相反，并混入另一种 contentType。
 	for i := 9; i >= 0; i-- {
@@ -143,7 +143,7 @@ func TestSearchIndexFastPathPagination(t *testing.T) {
 // TestSearchIndexFastPathStopsEarly 验证快路径「扫够 limit+1 条即停」：
 // 1000 条同 contentType 的文档，limit=10 时不应当把全部 1000 条都扫一遍。
 func TestSearchIndexFastPathStopsEarly(t *testing.T) {
-	ix := newMemoryIndex(IndexConfig{})
+	ix := newTestIndex(IndexConfig{})
 	base := time.Unix(1700000000, 0).UTC()
 	for i := 0; i < 1000; i++ {
 		d := Doc{
@@ -168,7 +168,7 @@ func TestSearchIndexFastPathStopsEarly(t *testing.T) {
 // TestSearchSizeIndexStillSorted 验证走 size 慢路径时仍按主键排序
 // （快路径改造不能顺手把需要重排的分支也一起「优化」掉）。
 func TestSearchSizeIndexStillSorted(t *testing.T) {
-	ix := newMemoryIndex(IndexConfig{})
+	ix := newTestIndex(IndexConfig{})
 	base := time.Unix(1700000000, 0).UTC()
 	for i := 9; i >= 0; i-- {
 		d := Doc{
