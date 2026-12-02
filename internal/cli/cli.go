@@ -61,6 +61,7 @@ SERVER FLAGS:
   -catalog-tag-whitelist   comma-separated tag keys to index
   -catalog-reconcile      full sidecar reconcile interval (default 5m)
   -catalog-snap-docs      snapshot trigger: WAL records since last snapshot (default 1000000)
+  -catalog-no-bloom      disable SSTable bloom filter (ablation experiment only)
   -metrics-influx-url     InfluxDB URL for metrics export (empty = disabled)
   -metrics-influx-org     InfluxDB org (env GOS3_INFLUX_ORG)
   -metrics-influx-bucket  InfluxDB bucket (env GOS3_INFLUX_BUCKET)
@@ -125,6 +126,9 @@ func runServer(args []string) int {
 	// 快照触发阈值：默认 100 万条（生产几乎不触发）；对照实验要把它调小，
 	// 好让「快照轮转 + WAL 截断 + 重启恢复」这条 LSM 关键路径真正被跑到。
 	fs.IntVar(&cfg.CatalogSnapDocs, "catalog-snap-docs", 1_000_000, "catalog snapshot trigger: WAL records since last snapshot")
+	// 布隆过滤器开关：默认开启。关闭后 SSTable 不写布隆段，
+	// 用于在同一套 LSM 引擎内部做消融实验，量化布隆过滤器的净收益。
+	fs.BoolVar(&cfg.CatalogNoBloom, "catalog-no-bloom", false, "disable SSTable bloom filter (ablation experiment only)")
 	// 白名单决定哪些 user-meta / tag 会进二级索引；不配则只索引系统字段。
 	metaWhitelistFlag := fs.String("catalog-meta-whitelist", "", "comma-separated user-meta keys to index (lowercase, without x-amz-meta- prefix)")
 	tagWhitelistFlag := fs.String("catalog-tag-whitelist", "", "comma-separated tag keys to index")
@@ -206,6 +210,7 @@ func runServer(args []string) int {
 			SnapDocs:          cfg.CatalogSnapDocs,
 			ReconcileInterval: cfg.CatalogReconcile,
 			Engine:            cfg.CatalogEngine,
+			NoBloom:           cfg.CatalogNoBloom,
 		}, logger)
 		if err != nil {
 			logger.Error("[gos3: catalog-init-failed]", "error", err.Error())

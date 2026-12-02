@@ -102,6 +102,9 @@ gos3 help
 | `-catalog-dir` | `<data-dir>/.catalog` | 索引目录 |
 | `-catalog-meta-whitelist` | — | 逗号分隔的 user-meta key（小写、不含 `x-amz-meta-` 前缀） |
 | `-catalog-tag-whitelist` | — | 逗号分隔的 tag key |
+| `-catalog-engine` | `lsm` | 存储引擎：`lsm`（跳表 memtable + 多层 SSTable + compaction + 布隆过滤器）/ `btree`（页式 B+ 树） |
+| `-catalog-snap-docs` | `1000000` | 快照触发阈值（自上次快照以来的 WAL 记录数） |
+| `-catalog-no-bloom` | `false` | 关闭 SSTable 布隆过滤器（**仅用于消融实验**：在同套 LSM 内部量化布隆的净收益） |
 
 端口约定：S3 服务 `9000`，节点间 gRPC `9001`。
 

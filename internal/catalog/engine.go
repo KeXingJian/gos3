@@ -26,6 +26,15 @@ type Config struct {
 	// "btree" = B+ 树（页式磁盘树 + buffer pool + checkpoint）。
 	Engine string
 
+	// NoBloom 关闭 SSTable 的布隆过滤器（仅用于**消融实验**）。
+	//
+	// 默认 false：每个 SSTable 带一份布隆过滤器，负查询可跳过整个文件。
+	// 置 true 后 SSTable 不写布隆段，点查必须逐文件做块内二分，
+	// 用于在**同一套 LSM 引擎内部**测量布隆过滤器的净收益：
+	// 其余结构（WAL、块索引、compaction、查询规划）完全不变，
+	// 因此性能差异可归因到布隆过滤器这一个变量。
+	NoBloom bool
+
 	// Src 是底层 store（通常是 *catalog.Indexed 包装前的原始 store）。
 	//
 	// 增量对账用它：① 读变更日志定位「哪些对象变了」；
@@ -53,13 +62,13 @@ type Status struct {
 	SinceSnapUp int    `json:"sinceSnapUp"` // 距上次快照积累的 WAL 记录数
 
 	// 引擎级对照实验维度（来自 kvStore 后端）。
-	Levels      int    `json:"levels"`      // LSM 层数（B+ 树恒为 1）
-	Files       int    `json:"files"`       // 后端文件数（SSTable / 页文件）
-	Compactions uint64 `json:"compactions"` // 累计 compaction 次数
-	Pages       uint64 `json:"pages"`       // B+ 树页数
-	Checkpoints uint64 `json:"checkpoints"` // B+ 树 checkpoint 次数
-	CacheHits   uint64 `json:"cacheHits"`   // B+ 树 buffer pool 命中
-	CacheMisses uint64 `json:"cacheMisses"` // B+ 树 buffer pool 未命中
+	Levels       int    `json:"levels"`       // LSM 层数（B+ 树恒为 1）
+	Files        int    `json:"files"`        // 后端文件数（SSTable / 页文件）
+	Compactions  uint64 `json:"compactions"`  // 累计 compaction 次数
+	Pages        uint64 `json:"pages"`        // B+ 树页数
+	Checkpoints  uint64 `json:"checkpoints"`  // B+ 树 checkpoint 次数
+	CacheHits    uint64 `json:"cacheHits"`    // B+ 树 buffer pool 命中
+	CacheMisses  uint64 `json:"cacheMisses"`  // B+ 树 buffer pool 未命中
 	BloomChecked uint64 `json:"bloomChecked"` // 布隆过滤器判定次数
 	BloomSkipped uint64 `json:"bloomSkipped"` // 布隆过滤器跳过次数
 }
@@ -84,7 +93,7 @@ type Engine struct {
 	// reconState 是增量对账状态（游标 + 上次全量校验时间）。
 	reconState reconcileState
 	// files 是后端最近一次 Flush 产出的文件清单（写进 MANIFEST 用于恢复）。
-	files []string
+	files   []string
 	walDocs int    // 自上次快照以来的 WAL 记录数
 	engine  string // lsm | btree，仅用于状态展示与指标 tag 一致性
 	snaps   uint64 // 快照轮转次数（只增计数）

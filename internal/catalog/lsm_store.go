@@ -108,15 +108,17 @@ type sstWriter struct {
 	// 只放块首键会让同一块内的其他键被误判为「不存在」，
 	// 造成点查静默丢数据（布隆过滤器只能假阳性，假阴性是 bug）。
 	allKeys [][]byte
+	// noBloom 关闭布隆过滤器（消融实验用）。
+	noBloom bool
 }
 
-// newSSTWriter 创建 sstable 写入器。
-func newSSTWriter(path string, level int, ks Keyspace) (*sstWriter, error) {
+// newSSTWriterOpt 创建 sstable 写入器，可选择不写布隆过滤器（消融实验用）。
+func newSSTWriterOpt(path string, level int, ks Keyspace, noBloom bool) (*sstWriter, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	return &sstWriter{path: path, file: f, level: level, ks: ks}, nil
+	return &sstWriter{path: path, file: f, level: level, ks: ks, noBloom: noBloom}, nil
 }
 
 // add 追加一条记录（键必须严格递增）。
@@ -197,15 +199,23 @@ func (w *sstWriter) finish() (*sstable, error) {
 		w.flushBlock()
 	}
 	// 布隆过滤器覆盖**全部**键（布隆只能假阳性，假阴性会丢数据）。
-	bf := newBloomFilter(w.entries)
-	for _, k := range w.allKeys {
-		bf.add(k)
+	//
+	// 消融实验（noBloom）下整段不写，bloomLen=0，
+	// 读路径由 openSSTable 判定「无布隆段」而直接跳过过滤。
+	var bloomBytes []byte
+	if !w.noBloom {
+		bf := newBloomFilter(w.entries)
+		for _, k := range w.allKeys {
+			bf.add(k)
+		}
+		bloomBytes = bf.serialize()
 	}
-	bloomBytes := bf.serialize()
 	recordsLen := w.offset
-	if _, err := w.file.Write(bloomBytes); err != nil {
-		w.file.Close()
-		return nil, err
+	if len(bloomBytes) > 0 {
+		if _, err := w.file.Write(bloomBytes); err != nil {
+			w.file.Close()
+			return nil, err
+		}
 	}
 	bloomOff := recordsLen
 	bloomLen := int64(len(bloomBytes))
@@ -433,16 +443,16 @@ func decodeSSTRecord(data []byte) (ks Keyspace, key []byte, doc *Doc, tomb bool,
 
 // lsmStore 是 LSM 后端实现。
 type lsmStore struct {
-	dir    string
-	cfg    Config
-	gen    uint64
-	mems   map[Keyspace]*omap // 每个键空间一个 memtable（跳表）
-	tombs  map[Keyspace]*omap // 每个键空间一个墓碑表（跳表）
-	levels [][]*sstReader     // 每层的 sstable 列表（按创建顺序，先老后新）
+	dir             string
+	cfg             Config
+	gen             uint64
+	mems            map[Keyspace]*omap // 每个键空间一个 memtable（跳表）
+	tombs           map[Keyspace]*omap // 每个键空间一个墓碑表（跳表）
+	levels          [][]*sstReader     // 每层的 sstable 列表（按创建顺序，先老后新）
 	compactionCount uint64
 	bloomChecked    uint64
 	bloomSkipped    uint64
-	sstSeq           int
+	sstSeq          int
 }
 
 // newLSMStore 创建 LSM 后端。
@@ -889,7 +899,7 @@ func (s *lsmStore) flushKeyspace(k Keyspace) error {
 	}
 	name := fmt.Sprintf("sst-%d-%s-%06d.sst", s.gen, k.String(), s.sstSeq)
 	s.sstSeq++
-	w, err := newSSTWriter(filepath.Join(s.dir, name), 0, k)
+	w, err := newSSTWriterOpt(filepath.Join(s.dir, name), 0, k, s.cfg.NoBloom)
 	if err != nil {
 		return err
 	}
@@ -1083,7 +1093,7 @@ func (s *lsmStore) compactLevelKS(li int, ks Keyspace) error {
 	}
 	name := fmt.Sprintf("sst-%d-l%d-%s-%06d.sst", s.gen, li+1, ks.String(), s.sstSeq)
 	s.sstSeq++
-	w, err := newSSTWriter(filepath.Join(s.dir, name), li+1, ks)
+	w, err := newSSTWriterOpt(filepath.Join(s.dir, name), li+1, ks, s.cfg.NoBloom)
 	if err != nil {
 		return err
 	}

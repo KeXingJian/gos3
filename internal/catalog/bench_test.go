@@ -389,3 +389,79 @@ func BenchmarkEngineRandomWrite(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkBloomAblation 布隆过滤器消融实验（LSM 引擎内部 A/B）。
+//
+// 这是任务书要求⑤「测量并分析 p50/p95/p99 延迟，验证布隆过滤器的优化效果」
+// 的**主证据**：自变量只有「SSTable 是否带布隆过滤器」一个，
+// 其余结构（WAL、块索引、compaction、查询规划、记录编码）完全不变，
+// 因此性能差异可直接归因到布隆过滤器。
+//
+// 两组对比：
+//
+//	bloom    —— 开启布隆过滤器（默认）
+//	no-bloom —— 关闭布隆过滤器（Config.NoBloom）
+//
+// **负查询的键必须落在文件的 [minKey, maxKey] 区间内**——这是本基准最容易
+// 做错的地方。LSM 读路径先做区间剪枝（比布隆更便宜），落在区间外的键
+// 在到达布隆过滤器之前就被跳过了：那种情况下测到的是「区间剪枝」的收益，
+// 不是布隆的，甚至会出现「关布隆反而更快」的假象。
+//
+// 所以这里只写入偶数序号的键（obj-00000000、obj-00000002、...），
+// 负查询用夹在中间的奇数序号键（obj-00000001、obj-00000003、...）：
+// 区间内、确实不存在、必然走到布隆过滤器 —— 这才是布隆的主战场。
+func BenchmarkBloomAblation(b *testing.B) {
+	const n = 50000
+	impls := []struct {
+		name string
+		cfg  Config
+	}{
+		{"bloom", Config{Engine: "lsm"}},
+		{"no-bloom", Config{Engine: "lsm", NoBloom: true}},
+	}
+	for _, impl := range impls {
+		b.Run(impl.name+"/point-get-miss", func(b *testing.B) {
+			st, _ := benchStoreSparse(b, impl.cfg, n)
+			defer st.Close()
+			h := st.ks(KeyPrimary)
+			b.ReportAllocs()
+			b.ResetTimer()
+			i := 0
+			for b.Loop() {
+				i++
+				key := primaryKey("bench", fmt.Sprintf("obj-%08d", i*2+1), "null")
+				if _, ok := h.Get(key); ok {
+					b.Fatal("unexpected hit")
+				}
+			}
+		})
+		b.Run(impl.name+"/point-get-hit", func(b *testing.B) {
+			st, _ := benchStore(b, impl.cfg, n)
+			defer st.Close()
+			h := st.ks(KeyPrimary)
+			b.ReportAllocs()
+			b.ResetTimer()
+			i := 0
+			for b.Loop() {
+				i++
+				key := primaryKey("bench", fmt.Sprintf("obj-%08d", i%n), "null")
+				if _, ok := h.Get(key); !ok {
+					b.Fatal("unexpected miss")
+				}
+			}
+		})
+	}
+}
+
+// benchStoreSparse 构造一个"隔位稀疏"的后端：只写入偶数序号的键。
+//
+// 用于让负查询键（奇数序号）落在文件的 [minKey, maxKey] 区间内，
+// 从而真正走到布隆过滤器，而不是被区间剪枝提前挡掉。
+func benchStoreSparse(tb testing.TB, cfg Config, n int) (kvStore, string) {
+	st, dir := newBenchStore(tb, cfg)
+	ix := newMemoryIndex(st, testIndexCfg())
+	for i := 0; i < n; i++ {
+		ix.apply(Event{Op: OpPut, Doc: benchDoc(i * 2)})
+	}
+	return st, dir
+}

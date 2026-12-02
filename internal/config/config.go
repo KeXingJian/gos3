@@ -50,6 +50,9 @@ type Config struct {
 	CatalogReconcile    time.Duration
 	// CatalogSnapDocs 是快照触发阈值（自上次快照以来的 WAL 记录数）。
 	CatalogSnapDocs int
+	// CatalogNoBloom 关闭 SSTable 的布隆过滤器（仅用于消融实验：
+	// 在同一套 LSM 引擎内部测量布隆过滤器的净收益）。
+	CatalogNoBloom bool
 
 	// Metrics 上报到 InfluxDB 的配置（URL 为空 = 禁用上报）
 	MetricsInfluxURL    string
