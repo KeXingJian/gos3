@@ -480,6 +480,34 @@ func (e *Erasure) PutObject(ctx context.Context, bucket, object string, data io.
 	return info, nil
 }
 
+// StatVersion 返回对象**指定版本**的权威元数据（供 Catalog 增量对账回查 sidecar）。
+//
+// 与 StatObject 的区别：
+//   - StatObject 对删除标记返回 ErrDeleteMarker；
+//   - StatVersion 对删除标记**正常返回**（DeleteMarker=true），
+//     因为删除标记本身也是索引里的一条 Doc，必须能被对账看到。
+//
+// versionID 为空表示取最新版本（与 resolveVersion 的语义一致）。
+// 元数据按 quorum 归约读取（readMetaQuorum），单盘脏元数据不会被采用。
+// 返回值带 IsLatest：sidecar 的版本顺序（Versions[0]）是「谁是最新版本」的唯一权威。
+func (e *Erasure) StatVersion(ctx context.Context, bucket, object, versionID string) (VersionInfo, error) {
+	if !validBucketName(bucket) {
+		return VersionInfo{}, ErrInvalidBucketName
+	}
+	if !validObjectName(object) {
+		return VersionInfo{}, ErrInvalidObjectName
+	}
+	meta, err := e.readMetaQuorum(ctx, bucket, object)
+	if err != nil {
+		return VersionInfo{}, err
+	}
+	version, i, ok := resolveVersion(meta, versionID)
+	if !ok {
+		return VersionInfo{}, ErrNoSuchVersion
+	}
+	return VersionInfo{ObjectInfo: version.toInfo(bucket, object), IsLatest: i == 0}, nil
+}
+
 func (e *Erasure) GetObjectTagging(ctx context.Context, bucket, object, versionID string) (map[string]string, error) {
 	if !validBucketName(bucket) {
 		return nil, ErrInvalidBucketName
@@ -539,6 +567,8 @@ func (e *Erasure) PutObjectTagging(ctx context.Context, bucket, object, versionI
 		e.restoreMeta(ctx, bucket, object, old)
 		return err
 	}
+	e.recordChange(ChangePut, bucket, object, meta.Versions[i].VersionID,
+		meta.Versions[i].Size, meta.Versions[i].ETag, meta.Versions[i].ModTime)
 	return nil
 }
 
@@ -631,6 +661,7 @@ func (e *Erasure) DeleteObject(ctx context.Context, bucket, object, versionID st
 		if !version.DeleteMarker {
 			e.removeVersionData(ctx, bucket, object, version)
 		}
+		e.recordChange(ChangeDel, bucket, object, versionID, 0, "", time.Now().UTC())
 		return DeleteResult{VersionID: versionID}, nil
 	}
 
@@ -665,6 +696,7 @@ func (e *Erasure) DeleteObject(ctx context.Context, bucket, object, versionID st
 		for _, v := range replaced {
 			e.removeVersionData(ctx, bucket, object, v)
 		}
+		e.recordChange(ChangeDel, bucket, object, id, 0, "", time.Now().UTC())
 		return DeleteResult{VersionID: id, DeleteMarker: true}, nil
 	default:
 		if errors.Is(err, ErrObjectNotFound) {
@@ -679,6 +711,7 @@ func (e *Erasure) DeleteObject(ctx context.Context, bucket, object, versionID st
 		for _, v := range removed {
 			e.removeVersionData(ctx, bucket, object, v)
 		}
+		e.recordChange(ChangeDel, bucket, object, NullVersionID, 0, "", time.Now().UTC())
 		return DeleteResult{VersionID: NullVersionID}, nil
 	}
 }
@@ -1052,6 +1085,7 @@ func (e *Erasure) CompleteMultipartUpload(ctx context.Context, bucket, object, u
 	for _, v := range stale {
 		e.removeVersionData(ctx, bucket, object, v)
 	}
+	e.recordChange(ChangePut, bucket, object, version.VersionID, version.Size, version.ETag, version.ModTime)
 	e.log.Info("[gos3: complete-multipart-upload]", "bucket", bucket, "object", object, "version", versionID, "size", total, "parts", len(refs))
 	return version.toInfo(bucket, object), nil
 }

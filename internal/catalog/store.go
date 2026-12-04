@@ -46,6 +46,7 @@ func New(st store.Store, cfg Config, log *slog.Logger) (*Indexed, error) {
 		log = slog.Default()
 	}
 	// 把底层 store 传给引擎：增量对账要用它的变更日志 + 权威元数据回查。
+	cfg.Logger = log
 	eng, err := NewEngine(cfg, rebuildFromStore(context.Background(), st))
 	if err != nil {
 		return nil, err
@@ -77,6 +78,10 @@ func NewIndexed(st store.Store, eng *Engine, queueSize int, log *slog.Logger) *I
 //
 // 全量重建只在「索引结构损坏 / 后端类型切换 / 人工 reindex」时发生，
 // 那是有明确触发原因的恢复动作，不是周期性例行动作。
+//
+// 每轮对账前先检查是否到了兜底全量校验的时间（MaybeFullScan）：
+// 变更日志是派生数据，可能被清理/截断，增量对账会漏变更，
+// 因此需要低频的全量校验兜底。
 func (s *Indexed) reconcileLoop() {
 	defer close(s.reconcileDone)
 	ticker := time.NewTicker(s.reconcileInterval)
@@ -85,6 +90,12 @@ func (s *Indexed) reconcileLoop() {
 		select {
 		case <-ticker.C:
 			s.reconcileMu.Lock()
+			// 兜底：到时间就做一次全量校验（清空变更日志残留的不连续问题）。
+			if done, err := s.eng.MaybeFullScan(context.Background(), false); err != nil {
+				s.log.Warn("[gos3: catalog-fullscan-failed]", "error", err.Error())
+			} else if done {
+				s.log.Info("[gos3: catalog-fullscan-done]", "docs", s.eng.Status().Docs)
+			}
 			n, err := s.eng.Reconcile(context.Background())
 			if err != nil {
 				s.log.Warn("[gos3: catalog-reconcile-failed]", "error", err.Error())
@@ -125,7 +136,6 @@ func (s *Indexed) Close() {
 	}
 	_ = s.eng.Close()
 }
-
 
 // Engine 返回底层引擎（供查询层/状态接口使用）。
 func (s *Indexed) Engine() *Engine { return s.eng }

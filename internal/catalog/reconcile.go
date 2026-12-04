@@ -43,12 +43,20 @@ type reconcileState struct {
 	LastFullScan int64 `json:"lastFullScan"`
 }
 
+// ErrCursorGap 表示变更日志的 seq 不连续：中间有记录丢了
+// （段被清理、文件被截断、日志被删）。此时增量对账必然漏变更，
+// 必须退回全量扫描，不能继续推进游标。
+var ErrCursorGap = errors.New("catalog: change log cursor gap")
+
 // ReconcileSource 是增量对账的数据源：能提供变更日志并回查单个对象的权威元数据。
 type ReconcileSource interface {
 	// Changes 返回变更日志；返回 nil 表示该后端不支持增量对账。
 	Changes() *store.ChangeLog
 	// StatVersion 返回对象某版本的权威元数据；对象不存在时返回 error。
-	StatVersion(ctx context.Context, bucket, object, versionID string) (store.ObjectInfo, error)
+	//
+	// 返回值带 IsLatest：sidecar 的版本顺序是「谁是最新版本」的唯一权威，
+	// 对账必须按它来，不能靠索引里的旧值推断。
+	StatVersion(ctx context.Context, bucket, object, versionID string) (store.VersionInfo, error)
 }
 
 // Reconcile 做一次增量对账，返回补进索引的条目数。
@@ -84,6 +92,19 @@ func (e *Engine) reconcileByChangeLog(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
+	// 游标连续性检查：变更日志里的 seq 必须是 since+1 开始的连续序列。
+	//
+	// 不连续意味着中间有记录丢了（段被清理、文件被截断、日志被删）。
+	// 此时增量对账**必然漏变更**，必须退回全量扫描，不能继续推进游标。
+	if recs[0].Seq != since+1 {
+		return 0, fmt.Errorf("%w: expect seq %d, got %d", ErrCursorGap, since+1, recs[0].Seq)
+	}
+	for i := 1; i < len(recs); i++ {
+		if recs[i].Seq != recs[i-1].Seq+1 {
+			return 0, fmt.Errorf("%w: seq jump %d -> %d", ErrCursorGap, recs[i-1].Seq, recs[i].Seq)
+		}
+	}
+
 	// 按 (bucket, key, versionID) 去重：同一对象的多次变更只回查一次。
 	type key struct{ bucket, object, version string }
 	latest := make(map[key]store.ChangeRecord)
@@ -104,13 +125,29 @@ func (e *Engine) reconcileByChangeLog(ctx context.Context) (int, error) {
 		}
 		info, err := src.StatVersion(ctx, k.bucket, k.object, k.version)
 		if err != nil {
-			// 对象已被彻底删除（或版本已消失）：从索引里摘掉。
-			if e.removeDoc(k.bucket, k.object, k.version) {
-				patched++
+			// 版本已不存在（对象被彻底删除，或该版本被移除）：从索引里摘掉。
+			//
+			// 只有「对象整体消失」才摘；其它错误（如 quorum 不足）不能当成删除，
+			// 否则一次读失败就会把索引里的对象误删。
+			if errors.Is(err, store.ErrObjectNotFound) || errors.Is(err, store.ErrNoSuchVersion) {
+				removed, rerr := e.removeDoc(k.bucket, k.object, k.version)
+				if rerr != nil {
+					return patched, rerr
+				}
+				if removed {
+					patched++
+				}
+				continue
 			}
-			continue
+			// 其它错误（quorum 不足、盘不可用）：本轮不处理这条，
+			// 游标**不推进**，下一轮重试。
+			return patched, fmt.Errorf("catalog: stat version %s/%s: %w", k.bucket, k.object, err)
 		}
-		if e.upsertDocFromInfo(info) {
+		updated, uerr := e.upsertDocFromInfo(info)
+		if uerr != nil {
+			return patched, uerr
+		}
+		if updated {
 			patched++
 		}
 	}
@@ -130,23 +167,51 @@ func (e *Engine) reconcileByChangeLog(ctx context.Context) (int, error) {
 	return patched, nil
 }
 
-
 // Reconcile 做一次对账，返回补进索引的条目数。
 //
 // 优先走**变更日志增量对账**（代价 O(变更数)，与对象总数无关）；
-// 变更日志不可用时退回**扫描对账**（扫描量 O(对象总数)，仅补差异）。
+// 变更日志不可用、或游标断裂（中间有记录丢失）时退回**扫描对账**
+// （扫描量 O(对象总数)，仅补差异）。
 //
 // 之所以要有两条路径：变更日志是派生数据，可能被删除或截断；
 // 扫描对账虽然贵，但能在日志缺失时仍然保证最终一致。
+//
+// 降级到扫描对账时会把游标重置为 0（ChangeSeq=0），并打日志说明原因，
+// 便于运维发现「增量对账长期不生效」。
 func (e *Engine) Reconcile(ctx context.Context) (int, error) {
-	if _, ok := e.src.(ReconcileSource); ok {
-		if cl := e.src.(ReconcileSource).Changes(); cl != nil {
-			return e.reconcileByChangeLog(ctx)
+	if src, ok := e.src.(ReconcileSource); ok {
+		if cl := src.Changes(); cl != nil {
+			n, err := e.reconcileByChangeLog(ctx)
+			if err == nil {
+				return n, nil
+			}
+			if !errors.Is(err, ErrCursorGap) {
+				return n, err
+			}
+			// 游标断裂：增量对账会漏变更，必须退回全量扫描。
+			// 重置游标，让下一轮从变更日志头部重新增量对账。
+			e.logGap(err)
+			e.resetCursor()
+			return e.reconcileByScan(ctx)
 		}
 	}
 	return e.reconcileByScan(ctx)
 }
 
+// logGap 记录游标断裂的降级事件（便于运维发现增量对账失效）。
+func (e *Engine) logGap(err error) {
+	e.log.Warn("[gos3: catalog-reconcile-degraded]",
+		"reason", "cursor-gap", "error", err.Error(),
+		"detail", "变更日志不连续，本轮退回全量扫描对账")
+}
+
+// resetCursor 把增量对账游标重置为 0（强制下一轮重新增量对账）。
+func (e *Engine) resetCursor() {
+	e.mu.Lock()
+	e.reconState.ChangeSeq = 0
+	_ = e.writeManifestLocked()
+	e.mu.Unlock()
+}
 
 // reconcileByScan 是**扫描式对账**（兜底路径）。
 //
@@ -199,36 +264,57 @@ func (e *Engine) reconcileByScan(ctx context.Context) (int, error) {
 }
 
 // removeDoc 从索引里删除一个版本；返回是否真的删掉了。
-func (e *Engine) removeDoc(bucket, object, versionID string) bool {
+//
+// 删除事件同样要**先落 WAL**再改内存索引：游标推进后，
+// 若这批补丁没进 WAL，崩溃重启就会「游标已推进、索引却没有补丁」——
+// 补丁被永久跳过。对账补丁的持久化要求与写路径一致。
+func (e *Engine) removeDoc(bucket, object, versionID string) (bool, error) {
 	pk := primaryKey(bucket, object, versionID)
 	if _, ok := e.ix.primary.Get(pk); !ok {
-		return false
+		return false, nil
 	}
-	e.ix.apply(Event{Op: OpDel, Doc: Doc{Bucket: bucket, Key: object, VersionID: versionID, Seq: e.seq + 1}})
 	e.seq++
-	return true
+	ev := Event{Op: OpDel, Doc: Doc{Bucket: bucket, Key: object, VersionID: versionID, Seq: e.seq}}
+	if err := e.wal.AppendDurable(e.seq, ev); err != nil {
+		e.seq--
+		return false, fmt.Errorf("catalog: wal append del: %w", err)
+	}
+	e.ix.apply(ev)
+	return true, nil
 }
 
 // upsertDocFromInfo 用权威元数据更新索引；返回内容是否真的变了。
 //
 // 比对维度取「对查询有影响」的字段：ETag / Size / ContentType / ModTime /
-// UserMeta / Tags / DeleteMarker。IsLatest 不比对——它由 sidecar 的版本顺序
-// 决定，对账只补内容差异。
-func (e *Engine) upsertDocFromInfo(info store.ObjectInfo) bool {
+// UserMeta / Tags / DeleteMarker。
+//
+// IsLatest **以 sidecar 为准**（sidecar 的版本顺序决定谁是最新版本）：
+// 增量对账不能沿用索引里的旧 IsLatest —— 那是上一轮的旧真相。
+// 覆盖写会新增一个版本并把旧版本的 IsLatest 清掉，若沿用旧值，
+// 索引里会同时存在两个 IsLatest=true 的版本，查询层按 IsLatest 过滤时
+// 会把旧版本也列出来。
+//
+// 补丁事件同样先落 WAL（fsync）再改内存索引，理由同 removeDoc。
+func (e *Engine) upsertDocFromInfo(info store.VersionInfo) (bool, error) {
 	versionID := info.VersionID
 	if versionID == "" {
 		versionID = store.NullVersionID
 	}
 	pk := primaryKey(info.Bucket, info.Name, versionID)
 	old, ok := e.ix.primary.Get(pk)
-	if ok && sameDocMeta(old, &info) {
-		return false
+	if ok && sameDocMeta(old, &info.ObjectInfo) && old.IsLatest == info.IsLatest {
+		return false, nil
 	}
-	d := docFromObjectInfo(info, old != nil && old.IsLatest)
+	d := docFromObjectInfo(info.ObjectInfo, info.IsLatest)
 	e.seq++
 	d.Seq = e.seq
-	e.ix.apply(Event{Op: OpPut, Doc: d})
-	return true
+	ev := Event{Op: OpPut, Doc: d}
+	if err := e.wal.AppendDurable(e.seq, ev); err != nil {
+		e.seq--
+		return false, fmt.Errorf("catalog: wal append put: %w", err)
+	}
+	e.ix.apply(ev)
+	return true, nil
 }
 
 // sameDocMeta 比较两个文档的「内容维度」是否一致。
@@ -269,9 +355,14 @@ const FullScanInterval = 30 * time.Minute
 
 // MaybeFullScan 判断是否到了做全量校验的时候；到了就做一次全量重建。
 //
-// 触发条件（满足其一）：
-//   - 距上次全量校验超过 FullScanInterval；
-//   - 增量对账失败（游标可能不连续，需要全量重来）。
+// 触发条件：
+//   - force=true（人工触发）；
+//   - 距上次全量校验超过 FullScanInterval。
+//
+// 全量重建后游标必须**校准到变更日志的当前末尾**（而不是重置为 0）：
+// 重建时 sidecar 已经是全部真相，日志里「游标之前」的变更都已被覆盖，
+// 从头再对账一遍只是白做功；同时把游标置 0 会让下一轮增量对账
+// 把历史变更全部重放一遍。
 func (e *Engine) MaybeFullScan(ctx context.Context, force bool) (bool, error) {
 	e.mu.Lock()
 	last := e.reconState.LastFullScan
@@ -280,13 +371,24 @@ func (e *Engine) MaybeFullScan(ctx context.Context, force bool) (bool, error) {
 	if !force && last != 0 && time.Since(time.Unix(0, last)) < FullScanInterval {
 		return false, nil
 	}
+	// fullRebuild 内部会自行加锁（它替换整个索引后端），这里不能持锁调用。
 	if err := e.fullRebuild(); err != nil {
 		return false, err
 	}
+	// 校准游标：对齐到变更日志当前末尾。
+	var seq uint64
+	if src, ok := e.src.(ReconcileSource); ok {
+		if cl := src.Changes(); cl != nil {
+			seq = cl.Seq()
+		}
+	}
 	e.mu.Lock()
 	e.reconState.LastFullScan = time.Now().UTC().UnixNano()
-	e.reconState.ChangeSeq = 0
-	_ = e.writeManifestLocked()
+	e.reconState.ChangeSeq = seq
+	if err := e.writeManifestLocked(); err != nil {
+		e.mu.Unlock()
+		return true, err
+	}
 	e.mu.Unlock()
 	return true, nil
 }

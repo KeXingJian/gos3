@@ -3,6 +3,7 @@ package catalog
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -41,6 +42,9 @@ type Config struct {
 	// ② 回查单个对象的权威元数据。
 	// 为 nil 时增量对账不可用，退化为扫描式对账。
 	Src any
+
+	// Logger 是引擎日志器；为 nil 时使用 slog.Default()。
+	Logger *slog.Logger
 }
 
 // Status 是引擎/装饰器的运行状态摘要。
@@ -100,6 +104,8 @@ type Engine struct {
 
 	// mu 保护 ix/gen/seq/wal：写路径（Append/Rebuild）拿写锁，查询/Status 拿读锁。
 	mu sync.RWMutex
+	// log 是引擎日志器（对账降级、索引异常等关键事件必须留痕）。
+	log *slog.Logger
 	// syncLoop 负责把「低写入速率下未达到 SyncEvery 的尾部记录」按 SyncTimeout
 	// 主动 fsync，避免它们无限期留在缓冲区里。
 	stopSync  chan struct{}
@@ -139,6 +145,10 @@ func NewEngine(cfg Config, rebuild RebuildFunc) (*Engine, error) {
 	if engine == "" {
 		engine = "lsm"
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	e := &Engine{
 		dir:       cfg.Dir,
 		cfg:       cfg,
@@ -146,6 +156,7 @@ func NewEngine(cfg Config, rebuild RebuildFunc) (*Engine, error) {
 		rebuild:   rebuild,
 		src:       cfg.Src,
 		engine:    engine,
+		log:       logger,
 		syncEvery: cfg.Wal.withDefaults().SyncTimeout,
 		stopSync:  make(chan struct{}),
 		syncDone:  make(chan struct{}),
@@ -338,10 +349,19 @@ func (e *Engine) replayWAL(appliedSeq uint64) error {
 }
 
 // fullRebuild 以 sidecar 为唯一真相全量重建：新 gen 快照 + 清旧段 + 换新 WAL。
+//
+// 本方法**自行加锁**：它会整体替换索引后端、WAL 与 gen，
+// 期间必须与写路径（Append）互斥。调用方不要预先持锁。
 func (e *Engine) fullRebuild() error {
 	if e.rebuild == nil {
 		return errors.New("catalog: full rebuild required but no rebuild source")
 	}
+	// 重建前排空 apply 队列：否则队列里残留的事件会在重建完成后
+	// 被 apply 到新索引上，把重建结果覆盖掉（新旧 gen 混在一起）。
+	e.drainApply()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
 	newGen := e.gen + 1
 
 	// 重建在**全新后端**上进行，避免旧后端的残留结构污染。
@@ -381,6 +401,13 @@ func (e *Engine) fullRebuild() error {
 		return err
 	}
 	e.files = files
+	// 重建后校准增量对账游标：对齐到变更日志当前末尾。
+	//
+	// 重建时 sidecar 已经是全部真相，游标之前的变更都已被覆盖；
+	// 若游标还停在 0，下一轮增量对账会把全部历史变更重放一遍
+	// （O(历史变更数) 而不是 O(增量变更数)），白做功。
+	reconState := e.reconState
+	reconState.ChangeSeq = e.changeLogSeq()
 	if _, _, err := writeSnapshotAtomic(e.dir, newGen, ix); err != nil {
 		return err
 	}
@@ -392,6 +419,7 @@ func (e *Engine) fullRebuild() error {
 		SnapshotMaxSeq: maxSeq,
 		Engine:         e.engine,
 		Files:          files,
+		Reconcile:      &reconState,
 	}); err != nil {
 		return err
 	}
@@ -409,7 +437,24 @@ func (e *Engine) fullRebuild() error {
 	e.gen = newGen
 	e.seq = maxSeq
 	e.walDocs = 0
+	e.reconState = reconState
 	return nil
+}
+
+// changeLogSeq 返回变更日志当前的末尾序号（无变更日志时返回 0）。
+//
+// 用于校准增量对账游标：重建后 sidecar 已是全部真相，
+// 游标应直接对齐到日志末尾，避免重放历史变更。
+func (e *Engine) changeLogSeq() uint64 {
+	src, ok := e.src.(ReconcileSource)
+	if !ok {
+		return 0
+	}
+	cl := src.Changes()
+	if cl == nil {
+		return 0
+	}
+	return cl.Seq()
 }
 
 // Append 分配 seq、**同步写 WAL 并等 fsync**、再异步投递索引构建。
@@ -565,19 +610,24 @@ func (e *Engine) Close() error {
 // 被 apply 到新索引上，把重建结果覆盖掉（新旧 gen 混在一起）。
 func (e *Engine) Rebuild() error {
 	e.drainApply()
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	// fullRebuild 内部自行加锁（它替换整个索引后端）。
 	return e.fullRebuild()
 }
 
 // drainApply 阻塞直到 apply 队列被处理完，且已 apply 的 seq 追平已分配的 seq。
 //
 // 用于「重建 / 全量对账」这类需要索引与 WAL 严格对齐的操作之前。
+//
+// 启动恢复路径（recover）里索引尚未建立，ix 为 nil —— 此时没有任何
+// 待 apply 的事件，直接返回。
 func (e *Engine) drainApply() {
 	for {
 		e.mu.RLock()
 		allocated := e.seq
-		applied := e.ix.appliedSeq
+		applied := uint64(0)
+		if e.ix != nil {
+			applied = e.ix.appliedSeq
+		}
 		e.mu.RUnlock()
 		if len(e.applyQ) == 0 && applied >= allocated {
 			return

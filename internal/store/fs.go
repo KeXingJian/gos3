@@ -521,6 +521,33 @@ func (f *FS) StatObject(ctx context.Context, bucket, object, versionID string) (
 	return version.toInfo(bucket, object), nil
 }
 
+// StatVersion 返回对象**指定版本**的权威元数据（供 Catalog 增量对账回查 sidecar）。
+//
+// 与 StatObject 的区别：
+//   - StatObject 对删除标记返回 ErrDeleteMarker；
+//   - StatVersion 对删除标记**正常返回**（DeleteMarker=true），
+//     因为删除标记本身也是索引里的一条 Doc，必须能被对账看到。
+//
+// versionID 为空表示取最新版本（与 resolveVersion 的语义一致）。
+// 返回值带 IsLatest：sidecar 的版本顺序（Versions[0]）是「谁是最新版本」的唯一权威。
+func (f *FS) StatVersion(ctx context.Context, bucket, object, versionID string) (VersionInfo, error) {
+	if !validBucketName(bucket) {
+		return VersionInfo{}, ErrInvalidBucketName
+	}
+	if !validObjectName(object) {
+		return VersionInfo{}, ErrInvalidObjectName
+	}
+	meta, err := f.readObjectMeta(bucket, object)
+	if err != nil {
+		return VersionInfo{}, err
+	}
+	version, i, ok := resolveVersion(meta, versionID)
+	if !ok {
+		return VersionInfo{}, ErrNoSuchVersion
+	}
+	return VersionInfo{ObjectInfo: version.toInfo(bucket, object), IsLatest: i == 0}, nil
+}
+
 func (f *FS) GetObjectTagging(ctx context.Context, bucket, object, versionID string) (map[string]string, error) {
 	if !validBucketName(bucket) {
 		return nil, ErrInvalidBucketName
@@ -636,6 +663,7 @@ func (f *FS) DeleteObject(ctx context.Context, bucket, object, versionID string)
 			return DeleteResult{}, err
 		}
 		f.log.Info("[gos3: delete-marker]", "bucket", bucket, "object", object, "version", id)
+		f.recordChange(ChangeDel, bucket, object, fsVersion{VersionID: id, ModTime: marker.ModTime})
 		return DeleteResult{VersionID: id, DeleteMarker: true}, nil
 	case VersioningSuspended:
 		meta, err := f.readObjectMeta(bucket, object)
@@ -650,6 +678,7 @@ func (f *FS) DeleteObject(ctx context.Context, bucket, object, versionID string)
 			return DeleteResult{}, err
 		}
 		f.log.Info("[gos3: delete-marker]", "bucket", bucket, "object", object, "version", NullVersionID)
+		f.recordChange(ChangeDel, bucket, object, fsVersion{VersionID: NullVersionID, ModTime: marker.ModTime})
 		return DeleteResult{VersionID: NullVersionID, DeleteMarker: true}, nil
 	default:
 		meta, err := f.readObjectMeta(bucket, object)
