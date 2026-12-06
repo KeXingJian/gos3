@@ -37,7 +37,7 @@ const (
 
 // Event 是一次索引变更事件。
 type Event struct {
-	Op  Op
+	Op  Op //操作类型
 	Doc Doc
 }
 

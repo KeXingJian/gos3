@@ -355,6 +355,7 @@ scripts/                E2E 验证脚本
 | [docs/catalog-storage-engine.md](docs/catalog-storage-engine.md) | 引擎层深挖 |
 | [docs/file-metadata-reference.md](docs/file-metadata-reference.md) | 文件元数据参考 |
 | [docs/catalog-engine-comparison.md](docs/catalog-engine-comparison.md) | 存储引擎对照：LSM vs B+ 树（结构说明 + 等价性验证 + 局限性） |
+| [docs/internal-package-guide.md](docs/internal-package-guide.md) | internal 包职责说明（逐文件说明非测试源文件的作用） |
 
 ## 测试与验证
 

@@ -180,7 +180,6 @@ func NewEngine(cfg Config, rebuild RebuildFunc) (*Engine, error) {
 const applyQueueSize = 64 * 1024
 
 // applyLoop 是 applier 线程：串行消费事件，按 seq 顺序更新内存索引。
-//
 // 单线程保证 apply 顺序 = WAL 顺序，这是恢复重放能复现同一索引状态的前提。
 func (e *Engine) applyLoop() {
 	defer close(e.applyDone)
