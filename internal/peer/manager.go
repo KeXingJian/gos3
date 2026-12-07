@@ -18,6 +18,14 @@ const (
 	defaultProbeInterval = 5 * time.Second
 	// probeTimeout 是单次 Health 探测的超时；离线 peer 必须快速失败，不能拖住调用方。
 	probeTimeout = 2 * time.Second
+	// maxMessageSize 是 gRPC 消息上限，必须与 cluster.Build 里的服务端上限一致。
+	//
+	// 客户端默认上限只有 4 MiB，而纠删码分片大小 = 对象大小 / dataShards，
+	// 单个分片很容易超过 4 MiB（8 MiB 对象在 2+2 布局下分片就是 4 MiB + 5 字节）。
+	// 超限时远端读返回 ResourceExhausted，该分片被当成「盘上没有」，
+	// 于是读法定人数永远凑不齐 —— 表现为「写成功但读不回来」。
+	// 客户端与服务端两边都必须放开，否则分布式读会静默退化。
+	maxMessageSize = 128 << 20 // 128 MiB
 )
 
 // State 是一个 peer 的连接与在线状态快照。
@@ -84,6 +92,12 @@ func (m *Manager) dialOnce(ctx context.Context, addr string) (*entry, error) {
 	conn, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
+		// 与服务端保持同样的消息上限：否则远端盘读大分片会被截断，
+		// 表现为「读法定人数不足」（详见 maxMessageSize 的说明）。
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallRecvMsgSize(maxMessageSize),
+			grpc.MaxCallSendMsgSize(maxMessageSize),
+		),
 	)
 	if err != nil {
 		return nil, err

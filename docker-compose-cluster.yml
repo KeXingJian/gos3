@@ -1,0 +1,155 @@
+# gos3 4 节点分布式集群（Docker Compose）
+#
+# 拓扑：4 个节点 × 每节点 1 块盘 = 全局 4 块盘
+#   全局盘顺序（由 -advertise 地址字典序决定，所有节点推导一致）：
+#     slot 0 -> node1  slot 1 -> node2  slot 2 -> node3  slot 3 -> node4
+#
+# 纠删码布局：4 盘自动推导为 data=2 + parity=2（RS 2+2）
+#   - 读法定人数 read quorum  = 2
+#   - 写法定人数 write quorum = 3（data == parity 时额外 +1，避免只剩一半盘仍可写入）
+#
+# 容错语义：
+#   - 挂 1 个节点（丢 1 盘）：在线 3 盘 >= write quorum 3，仍可读写。
+#   - 挂 2 个节点（丢 2 盘）：在线 2 盘 >= read quorum 2，可读不可写。
+#   - 挂 3 个节点（丢 3 盘）：在线 1 盘 < read quorum 2，不可读（等剩余分片自愈回填）。
+#
+# 端口约定：S3 HTTP 9000，节点间 gRPC 9001（容器内），宿主机映射见下方 ports。
+#
+# 用法：
+#   docker compose -f docker-compose-cluster.yml up -d --wait
+#   mc alias set g http://127.0.0.1:19000 minioadmin minioadmin
+#   docker compose -f docker-compose-cluster.yml down -v     # 连数据卷一起清掉
+#
+# 注意：卷名带 project 前缀（默认目录名 "gos3"），多套集群同时跑请加 -p <name>。
+
+name: gos3-cluster
+
+x-gos3-common: &gos3-common
+  build:
+    context: .
+    target: runtime
+  image: gos3:cluster
+  environment:
+    GOS3_ROOT_USER: ${GOS3_ROOT_USER:-minioadmin}
+    GOS3_ROOT_PASSWORD: ${GOS3_ROOT_PASSWORD:-minioadmin}
+    GOS3_OTEL_EXPORTER: ${GOS3_OTEL_EXPORTER:-stdout}
+  # 纠删码是「整对象、内存内」编解码：4 盘 RS 2+2 需要能同时持有 2 份对象副本，
+  # 这里给 512MiB，够演示与小文件压测；大对象需调大。
+  deploy:
+    resources:
+      limits:
+        cpus: "${GOS3_CPUS:-1.0}"
+        memory: ${GOS3_MEMORY:-512M}
+  restart: unless-stopped
+  stop_grace_period: 20s
+
+services:
+  node1:
+    <<: *gos3-common
+    container_name: gos3-node1
+    command:
+      - server
+      - -address
+      - ":9000"
+      - -grpc-address
+      - ":9001"
+      - -advertise
+      - node1:9001
+      - -peers
+      - node2:9001,node3:9001,node4:9001
+      - /data/d1
+    ports:
+      - "${GOS3_NODE1_PORT:-19000}:9000"
+      - "${GOS3_NODE1_GRPC_PORT:-19001}:9001"
+    volumes:
+      - node1-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+
+  node2:
+    <<: *gos3-common
+    container_name: gos3-node2
+    command:
+      - server
+      - -address
+      - ":9000"
+      - -grpc-address
+      - ":9001"
+      - -advertise
+      - node2:9001
+      - -peers
+      - node1:9001,node3:9001,node4:9001
+      - /data/d1
+    ports:
+      - "${GOS3_NODE2_PORT:-19002}:9000"
+      - "${GOS3_NODE2_GRPC_PORT:-19003}:9001"
+    volumes:
+      - node2-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+
+  node3:
+    <<: *gos3-common
+    container_name: gos3-node3
+    command:
+      - server
+      - -address
+      - ":9000"
+      - -grpc-address
+      - ":9001"
+      - -advertise
+      - node3:9001
+      - -peers
+      - node1:9001,node2:9001,node4:9001
+      - /data/d1
+    ports:
+      - "${GOS3_NODE3_PORT:-19004}:9000"
+      - "${GOS3_NODE3_GRPC_PORT:-19005}:9001"
+    volumes:
+      - node3-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+
+  node4:
+    <<: *gos3-common
+    container_name: gos3-node4
+    command:
+      - server
+      - -address
+      - ":9000"
+      - -grpc-address
+      - ":9001"
+      - -advertise
+      - node4:9001
+      - -peers
+      - node1:9001,node2:9001,node3:9001
+      - /data/d1
+    ports:
+      - "${GOS3_NODE4_PORT:-19006}:9000"
+      - "${GOS3_NODE4_GRPC_PORT:-19007}:9001"
+    volumes:
+      - node4-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:
+  node4-data:

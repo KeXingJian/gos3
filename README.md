@@ -77,6 +77,38 @@ mc ls local/demo
 docker compose up -d --wait gos3    # 单节点 4 盘纠删码
 ```
 
+### Docker（4 节点分布式集群）
+
+`docker-compose-cluster.yml`：4 个节点 × 每节点 1 块盘 = 全局 4 盘，纠删码自动推导为 **RS 2+2**（2 数据 + 2 校验）。
+
+```bash
+docker compose -f docker-compose-cluster.yml up -d --wait
+
+# 任选节点接入（宿主机端口 19000/19002/19004/19006 对应 node1~node4）
+mc alias set g http://127.0.0.1:19000 minioadmin minioadmin
+mc mb g/demo && mc cp ./file.txt g/demo/
+
+docker compose -f docker-compose-cluster.yml down -v    # 连数据卷一起清掉
+```
+
+| 节点 | S3 端口 | gRPC 端口 | 数据卷 |
+| --- | --- | --- | --- |
+| node1 | 19000 | 19001 | `node1-data` |
+| node2 | 19002 | 19003 | `node2-data` |
+| node3 | 19004 | 19005 | `node3-data` |
+| node4 | 19006 | 19007 | `node4-data` |
+
+容错语义（`read quorum = 2`，`write quorum = 3`）：
+
+| 存活节点 | 在线盘 | 可读 | 可写 |
+| --- | --- | --- | --- |
+| 4 | 4 | ✅ | ✅ |
+| 3（挂 1 节点） | 3 | ✅ | ✅ |
+| 2（挂 2 节点） | 2 | ✅ | ❌ |
+| 1（挂 3 节点） | 1 | ❌ | ❌ |
+
+> 端口可用 `GOS3_NODE1_PORT` 等环境变量覆盖；多套集群同时跑请加 `-p <project-name>`。
+
 ## 命令行
 
 ```
@@ -371,7 +403,7 @@ make verify-dist     # 分布式端到端验证（2 节点，含节点宕机重�
 
 - 纠删码为**整对象、内存内**编解码，超大对象受内存限制，gRPC 分片消息上限 128 MiB
 - 纠删码布局（盘数、数据 / 校验片）启动时固定，未持久化到 `format.json`
-- 集群成员静态配置，无分布式锁 / 选主，跨节点并发写同 key 不协调
+- 单个纠删码分片不得超过 128 MiB，即对象大小 ≤ `128 MiB × dataShards`（RS 2+2 下约 256 MiB）；超出会被 gRPC 消息上限拒绝
 - IAM 为最终一致复制（全量快照 + 修订号，最后写入者胜）
 - 生命周期仅支持 `Expiration`（Days / Date）
 - 分片上传暂存仅落在第一个全局盘
