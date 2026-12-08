@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
@@ -168,11 +169,12 @@ func (h *Handler) serveAdminBuckets(w http.ResponseWriter, r *http.Request, rest
 			}
 		}
 		type objectView struct {
-			Key       string `json:"key"`
-			Size      int64  `json:"size"`
-			ETag      string `json:"etag"`
-			Modified  string `json:"modified"`
-			VersionID string `json:"versionId"`
+			Key       string            `json:"key"`
+			Size      int64             `json:"size"`
+			ETag      string            `json:"etag"`
+			Tags      map[string]string `json:"tags,omitempty"`
+			Modified  string            `json:"modified"`
+			VersionID string            `json:"versionId"`
 		}
 		out := struct {
 			Objects     []objectView `json:"objects"`
@@ -182,7 +184,7 @@ func (h *Handler) serveAdminBuckets(w http.ResponseWriter, r *http.Request, rest
 		}{Objects: []objectView{}, Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextMarker}
 		for _, o := range res.Objects {
 			out.Objects = append(out.Objects, objectView{
-				Key: o.Name, Size: o.Size, ETag: o.ETag,
+				Key: o.Name, Size: o.Size, ETag: o.ETag, Tags: o.Tags,
 				Modified: o.ModTime.UTC().Format(time.RFC3339), VersionID: o.VersionID,
 			})
 		}
@@ -191,6 +193,12 @@ func (h *Handler) serveAdminBuckets(w http.ResponseWriter, r *http.Request, rest
 	}
 
 	object := tail
+	// ?tagging=true 时走对象标签子资源：GET 查标签、PUT 覆盖标签、DELETE 清空标签。
+	// 与 S3 的 /{bucket}/{object}?tagging 语义一致，但走管理端 Basic 鉴权。
+	if r.URL.Query().Has("tagging") {
+		h.adminObjectTagging(w, r, bucket, object)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		versionID := r.URL.Query().Get("versionId")
@@ -232,6 +240,92 @@ func (h *Handler) serveAdminBuckets(w http.ResponseWriter, r *http.Request, rest
 	}
 }
 
+// adminObjectTagging 管理端的对象标签子资源（控制台「编辑标签」用）。
+//
+//	GET    /gos3/admin/buckets/{bucket}/objects/{object}?tagging[&versionId=]
+//	PUT    同上，请求体 {"tags":{"key":"value",...}}
+//	DELETE 同上
+//
+// 权限分别对应 s3:GetObjectTagging / s3:PutObjectTagging / s3:DeleteObjectTagging。
+// versionId 为空表示作用于最新版本（与 S3 一致）。
+func (h *Handler) adminObjectTagging(w http.ResponseWriter, r *http.Request, bucket, object string) {
+	q := r.URL.Query()
+	versionID := q.Get("versionId")
+	resource := "arn:aws:s3:::" + bucket + "/" + object
+
+	switch r.Method {
+	case http.MethodGet:
+		if !h.IAM.IsAllowed(h.adminAccessKey(r), "s3:GetObjectTagging", resource) {
+			h.adminTaggingDenied(w, r, "s3:GetObjectTagging", resource)
+			return
+		}
+		tags, err := h.Store.GetObjectTagging(r.Context(), bucket, object, versionID)
+		if err != nil {
+			h.writeStoreError(w, r, err)
+			return
+		}
+		if tags == nil {
+			tags = map[string]string{}
+		}
+		writeJSONStatus(w, http.StatusOK, map[string]any{"tags": tags, "versionId": versionID})
+	case http.MethodPut:
+		if !h.IAM.IsAllowed(h.adminAccessKey(r), "s3:PutObjectTagging", resource) {
+			h.adminTaggingDenied(w, r, "s3:PutObjectTagging", resource)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		if err != nil {
+			writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		var in struct {
+			Tags map[string]string `json:"tags"`
+		}
+		if err := json.Unmarshal(body, &in); err != nil {
+			writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+			return
+		}
+		if err := h.Store.PutObjectTagging(r.Context(), bucket, object, versionID, in.Tags); err != nil {
+			h.writeStoreError(w, r, err)
+			return
+		}
+		h.Logger.Info("[gos3: admin-tagging-put]",
+			"access-key", h.adminAccessKey(r), "bucket", bucket, "object", object,
+			"version-id", versionID, "tags", len(in.Tags))
+		writeJSONStatus(w, http.StatusOK, map[string]any{"status": "ok", "tags": in.Tags, "versionId": versionID})
+	case http.MethodDelete:
+		if !h.IAM.IsAllowed(h.adminAccessKey(r), "s3:DeleteObjectTagging", resource) {
+			h.adminTaggingDenied(w, r, "s3:DeleteObjectTagging", resource)
+			return
+		}
+		if err := h.Store.DeleteObjectTagging(r.Context(), bucket, object, versionID); err != nil {
+			h.writeStoreError(w, r, err)
+			return
+		}
+		h.Logger.Info("[gos3: admin-tagging-delete]",
+			"access-key", h.adminAccessKey(r), "bucket", bucket, "object", object, "version-id", versionID)
+		writeJSONStatus(w, http.StatusOK, map[string]any{"status": "ok", "versionId": versionID})
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+// adminAccessKey 取当前管理端会话的 access key（用于鉴权与审计日志）。
+func (h *Handler) adminAccessKey(r *http.Request) string {
+	sess, ok := h.adminSession(r)
+	if !ok {
+		return ""
+	}
+	return sess.AccessKey
+}
+
+// adminTaggingDenied 记录标签操作被拒的日志并返回 403。
+func (h *Handler) adminTaggingDenied(w http.ResponseWriter, r *http.Request, action, resource string) {
+	h.Logger.Warn("[gos3: admin-tagging-denied]",
+		"access-key", h.adminAccessKey(r), "action", action, "resource", resource)
+	WriteError(w, r, ErrAccessDenied)
+}
+
 // adminObjectVersions 列出单个对象的所有历史版本（含删除标记）。
 // GET /gos3/admin/versions?bucket=&object=
 // 权限：s3:ListBucketVersions（与 S3 的 ListObjectVersions 一致）
@@ -260,13 +354,14 @@ func (h *Handler) adminObjectVersions(w http.ResponseWriter, r *http.Request, se
 		return
 	}
 	type versionView struct {
-		VersionID    string `json:"versionId"`
-		Size         int64  `json:"size"`
-		ETag         string `json:"etag"`
-		Modified     string `json:"modified"`
-		ContentType  string `json:"contentType"`
-		IsLatest     bool   `json:"isLatest"`
-		DeleteMarker bool   `json:"deleteMarker"`
+		VersionID    string            `json:"versionId"`
+		Size         int64             `json:"size"`
+		ETag         string            `json:"etag"`
+		Tags         map[string]string `json:"tags,omitempty"`
+		Modified     string            `json:"modified"`
+		ContentType  string            `json:"contentType"`
+		IsLatest     bool              `json:"isLatest"`
+		DeleteMarker bool              `json:"deleteMarker"`
 	}
 	out := struct {
 		Bucket   string        `json:"bucket"`
@@ -278,6 +373,7 @@ func (h *Handler) adminObjectVersions(w http.ResponseWriter, r *http.Request, se
 			VersionID:    v.VersionID,
 			Size:         v.Size,
 			ETag:         v.ETag,
+			Tags:         v.Tags,
 			Modified:     v.ModTime.UTC().Format(time.RFC3339),
 			ContentType:  v.ContentType,
 			IsLatest:     v.IsLatest,
@@ -299,13 +395,14 @@ func (h *Handler) adminListVersions(w http.ResponseWriter, r *http.Request, buck
 		return
 	}
 	type versionView struct {
-		Key          string `json:"key"`
-		Size         int64  `json:"size"`
-		ETag         string `json:"etag"`
-		Modified     string `json:"modified"`
-		VersionID    string `json:"versionId"`
-		IsLatest     bool   `json:"isLatest"`
-		DeleteMarker bool   `json:"deleteMarker"`
+		Key          string            `json:"key"`
+		Size         int64             `json:"size"`
+		ETag         string            `json:"etag"`
+		Tags         map[string]string `json:"tags,omitempty"`
+		Modified     string            `json:"modified"`
+		VersionID    string            `json:"versionId"`
+		IsLatest     bool              `json:"isLatest"`
+		DeleteMarker bool              `json:"deleteMarker"`
 	}
 	out := struct {
 		Objects             []versionView `json:"objects"`
@@ -316,7 +413,7 @@ func (h *Handler) adminListVersions(w http.ResponseWriter, r *http.Request, buck
 	}{Objects: []versionView{}, Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextKeyMarker, NextVersionIDMarker: res.NextVersionIDMarker}
 	for _, v := range res.Versions {
 		out.Objects = append(out.Objects, versionView{
-			Key: v.Name, Size: v.Size, ETag: v.ETag,
+			Key: v.Name, Size: v.Size, ETag: v.ETag, Tags: v.Tags,
 			Modified:     v.ModTime.UTC().Format(time.RFC3339),
 			VersionID:    v.VersionID,
 			IsLatest:     v.IsLatest,

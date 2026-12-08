@@ -182,30 +182,38 @@ func (h *Handler) DeleteBucket(w http.ResponseWriter, r *http.Request, bucket st
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// ListObjects 列出 bucket 内对象，并复用该入口处理若干 bucket 级子资源查询。
+// GetBucketLocation 返回 bucket 所在区域。
+// GET /{bucket}?location
+// 权限：s3:GetBucketLocation
+// 响应：200 XML LocationConstraint
+func (h *Handler) GetBucketLocation(w http.ResponseWriter, r *http.Request, bucket string) {
+	writeXML(w, http.StatusOK, locationConstraint{Xmlns: s3Namespace, Value: h.Region})
+}
+
+// GetBucketVersioning 返回 bucket 的版本控制状态。
+// GET /{bucket}?versioning
+// 权限：s3:GetBucketVersioning
+// 响应：200 XML VersioningConfiguration
+func (h *Handler) GetBucketVersioning(w http.ResponseWriter, r *http.Request, bucket string) {
+	status, err := h.Store.GetBucketVersioning(r.Context(), bucket)
+	if err != nil {
+		h.writeStoreError(w, r, err)
+		return
+	}
+	writeXML(w, http.StatusOK, versioningConfiguration{Xmlns: s3Namespace, Status: status})
+}
+
+// ListObjects 列出 bucket 内对象。
 // GET /{bucket}
-//   - ?location      -> 返回 region（s3:GetBucketLocation）
-//   - ?versioning    -> 返回版本控制状态（s3:GetBucketVersioning）
-//   - 默认           -> 列出对象（s3:ListBucket），支持 prefix/delimiter/max-keys/
-//     continuation-token/marker/start-after 分页参数
 //
-// 响应：200 XML（locationConstraint / versioningConfiguration / ListBucketResult）
+//	支持 prefix/delimiter/max-keys/continuation-token/marker/start-after 分页参数。
+//
+// 响应：200 XML ListBucketResult
+//
+// 注意：bucket 级子资源（?location / ?versioning / ?lifecycle / ?versions / ?uploads）
+// 由路由层分发到各自独立的接口，不在本方法内判断查询参数。
 func (h *Handler) ListObjects(w http.ResponseWriter, r *http.Request, bucket string) {
 	q := r.URL.Query()
-	if q.Has("location") {
-		writeXML(w, http.StatusOK, locationConstraint{Xmlns: s3Namespace, Value: h.Region})
-		return
-	}
-	if q.Has("versioning") {
-		status, err := h.Store.GetBucketVersioning(r.Context(), bucket)
-		if err != nil {
-			h.writeStoreError(w, r, err)
-			return
-		}
-		writeXML(w, http.StatusOK, versioningConfiguration{Xmlns: s3Namespace, Status: status})
-		return
-	}
-
 	opts := store.ListOptions{
 		Prefix:    q.Get("prefix"),
 		Delimiter: q.Get("delimiter"),

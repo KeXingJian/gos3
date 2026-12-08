@@ -88,31 +88,70 @@ flowchart TD
 
 ## 2. server / api —— HTTP 接入
 
-### `internal/server/server.go`（310 行）
+### `internal/server/server.go`（67 行）
 
-HTTP 服务的骨架：持有 `config`、存储后端、IAM 存储、健康视图；提供 `route` 总入口。
+HTTP 服务的骨架：持有 `config`、存储后端、IAM 存储、健康视图；提供 `Handler()` 返回对外的 `http.Handler`。
 
-路由匹配顺序（`route`）：管理接口 `/gos3/admin/*` → 内置 UI → 公开路径 → 根路径 → bucket/object。
+### `internal/server/routes.go`（226 行）
 
-### `internal/server/middleware.go`（155 行）
+**声明式路由表**（详见 [routing-architecture.md](routing-architecture.md)）。
+3 张操作表 —— `rootOps`（`/`）、`bucketOps`（`/{bucket}`）、`objectOps`（`/{bucket}/{key}`），
+每行声明「HTTP 方法 + 必需的查询参数 + IAM 权限 + 落到的 S3 接口」：
 
-HTTP 中间件链，由 `Server.middleware` 依次装配：
+```go
+bucketOp(http.MethodGet, "s3:GetLifecycleConfiguration", (*api.Handler).GetBucketLifecycle, "lifecycle"),
+bucketOp(http.MethodGet, "s3:ListBucket", (*api.Handler).ListObjects),
+```
+
+匹配规则：同一路径下按表内顺序，取第一行「方法相同且查询参数齐全」的；
+因此更具体的子资源写在前面。鉴权中间件与最终分发都调用同一个 `resolve()`，
+保证「放行的权限」与「执行的操作」永远来自同一行。
+
+### `internal/server/router.go`（180 行）
+
+基于 **gin** 的路由装配。`newRouter` 装配 gin 引擎与中间件链，`registerRoutes` 注册全部路由：
+
+| 路由 | 说明 |
+|---|---|
+| `GET /` | `ListBuckets` |
+| `ANY /healthz`、`ANY /minio/health/*` | 健康检查（公开） |
+| `ANY /ui`、`ANY /ui/` | 内置管理页（公开） |
+| `ANY /gos3/admin/*` | 管理接口（公开，内部走 Basic 鉴权） |
+| `/:bucket` | bucket 级操作（`?location` `?versioning` `?lifecycle` `?versions` `?uploads` `?delete` 等子资源） |
+| `/:bucket/*object` | object 级操作（`?tagging` `?uploadId` `?partNumber` `?uploads` 等子资源） |
+
+S3 路径按路由表自动编译：表里出现过的「方法 + 路径」注册真实路由，
+其余标准方法注册为 405。
+
+两处 gin 的行为需要显式关闭/绕开：
+
+- `RedirectTrailingSlash=false`：S3 中 `/bucket` 与 `/bucket/` 等价，gin 默认的 301 会破坏签名校验。
+- `HandleMethodNotAllowed=false`：gin 会为每个 HTTP 方法的路由树各查一次，并把回溯记录追加到
+  长度上限为 `maxSections`（路由中最多的 `/` 数）的切片里；静态路由与根级通配路由共存时
+  （如 `/healthz/`）会切片越界 panic，且发生在中间件之前、无法被兜底捕获。
+  改为在路由表里显式注册全部标准方法并自行返回 405。
+
+### `internal/server/middleware.go`（153 行）
+
+HTTP 中间件链，由 `newRouter` 依次装配（外层到内层）：
 
 | 中间件 | 作用 |
 |---|---|
+| `tracing` | 注入 trace 上下文（配合 `internal/telemetry`） |
+| `recoverer` | panic 恢复，避免单请求打挂整个进程 |
 | `requestID` | 生成/透传请求 ID（错误响应里回给客户端，便于排障） |
 | `accessLog` | 访问日志 + 耗时统计 |
-| `recoverer` | panic 恢复，避免单请求打挂整个进程 |
-| `tracing` | 注入 trace 上下文（配合 `internal/telemetry`） |
-| `auth` | SigV4 验签，失败走 `writeAuthError` 返回 S3 错误码 |
+| `auth` | SigV4 验签；所需权限取自路由表命中的那一行，失败走 `writeAuthError` 返回 S3 错误码 |
 
-`responseWriter` 是包装类型，用于捕获实际写出的状态码（供访问日志记录）。
+响应状态码直接取 gin 的 `c.Writer.Status()`，不再需要自定义的 `responseWriter` 包装类型。
 
-### `internal/api/handler.go`（812 行）
+### `internal/api/handler.go`
 
-**S3 协议处理器全集**。每个方法对应一个 S3 操作：
+**S3 协议处理器全集**。每个方法对应一个 S3 操作，**只做业务、不判断子资源**
+（子资源由路由表分发）：
 
 - Bucket 级：`ListBuckets` `CreateBucket` `HeadBucket` `DeleteBucket` `SetBucketVersioning`
+- Bucket 子资源：`GetBucketLocation` `GetBucketVersioning` `GetBucketLifecycle` `SetBucketLifecycle` `DeleteBucketLifecycle` `ListObjectVersions` `ListMultipartUploads`
 - Object 级：`ListObjects` `PutObject` `GetObject` `HeadObject` `DeleteObject` `DeleteObjects` `ListObjectVersions`
 - 标签：`GetObjectTagging` `PutObjectTagging` `DeleteObjectTagging`
 - 分片上传：`CreateMultipartUpload` `UploadPart` `ListParts` `CompleteMultipartUpload` `AbortMultipartUpload` `ListMultipartUploads`
@@ -482,6 +521,7 @@ OpenTelemetry 链路追踪初始化（`Setup`）与上下文注入。
 | `store` | `disk`, `lifecycle`, `heal`, `lock` | `api`, `catalog`, `server` |
 | `catalog` | `store`, `metrics` | `api` |
 | `api` | `store`, `iam`, `sign`, `catalog`, `lifecycle` | `server` |
+| `server` | `api`, `sign`, `iam`, gin | `cli` |
 | `disk` | gRPC | `store`, `cluster` |
 | `peer` | gRPC | `cluster` |
 | `lock` | gRPC | `store`, `cluster` |

@@ -33,7 +33,7 @@ func TestGetBucketVersioningEnabledByDefault(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/demo?versioning", nil)
 	rec := httptest.NewRecorder()
-	h.ListObjects(rec, req, "demo")
+	h.GetBucketVersioning(rec, req, "demo")
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())

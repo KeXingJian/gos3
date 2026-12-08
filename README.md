@@ -237,8 +237,15 @@ POST /gos3/admin/catalog/reindex        全量重建索引（仅 root）
 | `GET /gos3/admin/buckets/{bucket}/objects/{object}` | `versionId=` | 下载指定版本，不带则取最新版本 |
 | `DELETE /gos3/admin/buckets/{bucket}/objects/{object}` | `versionId=` | 只删指定版本，不带则删当前对象（版本化桶产生删除标记） |
 | `GET /gos3/admin/presign` | `versionId=` | 签发指向指定版本的预签名 URL |
+| `GET\|PUT\|DELETE /gos3/admin/buckets/{bucket}/objects/{object}` | `tagging=true`、`versionId=` | 对象标签子资源，需 `s3:Get/Put/DeleteObjectTagging` |
 
 控制台的 Buckets 页勾选「历史版本」即可查看同一 key 的全部版本、逐版本下载 / 分享 / 删除。
+
+**对象标签**：对象列表的 `Tags` 列直接显示标签徽标（悬停看完整 `key=value`）；
+点行内 `Tags` 按钮打开编辑弹窗，按 `key=value` 逐行填写即可增删改。
+标签**按版本独立存储**（与 S3 一致），所以在「Versions」面板里选历史版本编辑时，
+只会改到那个版本，不影响最新版本。保存是**整体覆盖**语义 —— 弹窗里删掉的标签会一并清空，
+点 `Clear all` 可一次清空全部标签。
 
 ## 可观测性
 
@@ -381,6 +388,7 @@ scripts/                E2E 验证脚本
 | [docs/architecture-summary.md](docs/architecture-summary.md) | 架构总结与包职责 |
 | [docs/runtime-architecture.md](docs/runtime-architecture.md) | 运行时架构 |
 | [docs/cluster-architecture.md](docs/cluster-architecture.md) | 集群架构 |
+| [docs/routing-architecture.md](docs/routing-architecture.md) | HTTP 接入层：声明式路由表（路由 / 鉴权 / 处理器同源） |
 | [docs/cluster-communication.md](docs/cluster-communication.md) | 集群通信 |
 | [docs/metadata-catalog.md](docs/metadata-catalog.md) | 元数据目录设计 |
 | [docs/catalog-architecture.md](docs/catalog-architecture.md) | 元数据存储引擎架构 |

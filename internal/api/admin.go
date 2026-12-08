@@ -181,6 +181,19 @@ func adminBucketAction(method, rest string, q url.Values) (action, resource stri
 	}
 
 	objectRes := bucketRes + "/" + strings.TrimPrefix(tail, "objects/")
+	// ?tagging=true 是对象标签子资源，映射到对应的 tagging 动作，
+	// 避免把「改标签」当成「改对象内容」来授权。
+	if q.Has("tagging") {
+		switch method {
+		case http.MethodGet:
+			return "s3:GetObjectTagging", objectRes, true
+		case http.MethodPut:
+			return "s3:PutObjectTagging", objectRes, true
+		case http.MethodDelete:
+			return "s3:DeleteObjectTagging", objectRes, true
+		}
+		return "", "", false
+	}
 	switch method {
 	case http.MethodGet:
 		return "s3:GetObject", objectRes, true

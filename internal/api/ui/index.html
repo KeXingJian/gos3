@@ -154,6 +154,10 @@
   .badge.del{background:#fff0f0;color:#c62828;border-color:#f5c2c2}
   code.ver{font-size:12px;color:var(--primary);background:var(--primary-soft);padding:1px 6px;border-radius:5px}
   .chip{display:inline-block;background:var(--primary-soft);color:var(--primary);border-radius:6px;padding:2px 8px;font-size:12px;margin:2px 3px 2px 0}
+  /* 对象标签列：每个标签一个徽标，超出列宽时换行而不是撑破表格 */
+  .tag-cell{font-size:12px;line-height:1.9;word-break:break-word}
+  .tag-chip{display:inline-block;background:var(--primary-soft);color:var(--primary);border:1px solid transparent;border-radius:6px;padding:1px 7px;margin:1px 3px 1px 0;font-weight:500;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
+  .tag-empty{color:var(--muted);opacity:.55}
   .muted{color:var(--muted)}
   .right{margin-left:auto;display:flex;gap:8px}
   .empty{color:var(--muted);text-align:center;padding:28px 16px}
@@ -174,7 +178,7 @@
   .col-key{width:auto}
   .col-bucket{width:11%}
   .col-size{width:8%}
-  .col-etag{width:12%}
+  .col-tag{width:20%}
   .col-modified{width:14%}
   .col-version{width:12%}
   .col-acts{width:22%}
@@ -384,10 +388,10 @@
               <div class="table-scroll">
                 <table class="obj" id="objectTable">
                   <colgroup>
-                    <col class="col-key"><col class="col-bucket"><col class="col-size"><col class="col-etag">
+                    <col class="col-key"><col class="col-bucket"><col class="col-size"><col class="col-tag">
                     <col class="col-modified"><col class="col-version"><col class="col-acts">
                   </colgroup>
-                  <thead><tr><th>Key</th><th class="col-bucket">Bucket</th><th>Size</th><th>ETag</th><th>Modified</th><th>Version</th><th></th></tr></thead>
+                  <thead><tr><th>Key</th><th class="col-bucket">Bucket</th><th>Size</th><th>Tags</th><th>Modified</th><th>Version</th><th></th></tr></thead>
                   <tbody id="objectRows"></tbody>
                 </table>
               </div>
@@ -490,7 +494,7 @@
             <tr>
               <th>Version</th>
               <th>Size</th>
-              <th>ETag</th>
+              <th>Tags</th>
               <th>Modified</th>
               <th class="c">状态</th>
               <th class="c">操作</th>
@@ -523,6 +527,25 @@
     <div class="foot">
       <button class="ghost" onclick="closeNewVersion()">Cancel</button>
       <button class="btn" onclick="confirmNewVersion()">Upload version</button>
+    </div>
+  </div>
+</div>
+<div id="tagModal" class="overlay">
+  <div class="modal">
+    <h3>Object tags</h3>
+    <p>为 <b id="tagObjectKey"></b> 编辑标签（版本 <code id="tagVersion"></code>）。标签按版本独立存储，保存后立即生效。</p>
+    <label class="field"><span>Tags（每行一个 key=value）</span>
+      <textarea id="tagInput" rows="6" placeholder="env=prod&#10;owner=alice"></textarea>
+    </label>
+    <div class="row muted" style="font-size:12px;gap:14px">
+      <span>最多 10 个标签；key ≤ 128 字符，value ≤ 256 字符。</span>
+      <span>保存是<strong>整体覆盖</strong>：留空的标签会被删除。</span>
+    </div>
+    <div id="tagNote" class="perm-note"></div>
+    <div class="foot">
+      <button class="ghost" onclick="closeTags()">Cancel</button>
+      <button class="danger" onclick="clearTags()">Clear all</button>
+      <button class="btn" onclick="saveTags()">Save</button>
     </div>
   </div>
 </div>
@@ -921,14 +944,14 @@ async function loadObjects(reset) {
       tr.querySelector('.pfx').onclick = () => { document.getElementById('objPrefix').value = pr; loadObjects(); };
       tb.appendChild(tr);
     });
-    objects.forEach(o => tb.appendChild(objectRow(o.key, o.size, o.etag, o.modified, o.versionId, o.isLatest, o.deleteMarker)));
+    objects.forEach(o => tb.appendChild(objectRow(o.key, o.size, o.tags, o.modified, o.versionId, o.isLatest, o.deleteMarker)));
     objNextMarker = res.nextMarker || '';
     objNextVersionMarker = res.nextVersionIdMarker || '';
     updateObjectPager(prefixes.length + objects.length, !!res.isTruncated);
   } catch (e) { setStatus(String(e.message || e), 'err'); }
 }
 
-function objectRow(key, size, etag, modified, versionId, isLatest, deleteMarker, bucket) {
+function objectRow(key, size, tags, modified, versionId, isLatest, deleteMarker, bucket) {
   const tr = document.createElement('tr');
   // 删除标记没有可下载的数据内容，单独标出来，避免和真实版本混淆。
   // 列宽有限，徽标用短文案 + title 保留完整含义。
@@ -939,7 +962,7 @@ function objectRow(key, size, etag, modified, versionId, isLatest, deleteMarker,
   // 列宽固定后长文件名会被省略号截断，用 title 保留完整内容以便悬停查看。
   tr.innerHTML = '<td><div class="key" title="' + esc(key) + '">' + ICON_FILE + '<span>' + esc(key) + '</span></div></td>' +
     '<td class="muted" title="' + esc(b) + '">' + esc(b) + '</td>' +
-    '<td>' + fmtSize(size) + '</td><td title="' + esc(String(etag || '')) + '"><code>' + esc(String(etag || '').slice(0, 12)) + '</code></td>' +
+    '<td>' + fmtSize(size) + '</td>' + tagCell(tags) +
     '<td class="muted">' + esc(modified) + '</td>' +
     '<td><div class="ver-wrap"><code class="ver">' + esc(shortVersion(versionId)) + '</code>' + badge + latest + '</div></td>';
   const td = document.createElement('td');
@@ -951,6 +974,10 @@ function objectRow(key, size, etag, modified, versionId, isLatest, deleteMarker,
     const sh = document.createElement('button'); sh.className = 'ghost sm'; sh.textContent = 'Share'; sh.onclick = () => shareObject(key, versionId, bucket);
     box.appendChild(dl); box.appendChild(sh);
   }
+  // 标签：按版本独立存储，编辑时必须带上 versionId，否则会打到错误的版本上。
+  const tg = document.createElement('button'); tg.className = 'ghost sm'; tg.textContent = 'Tags';
+  tg.onclick = () => openTags(key, bucket, versionId);
+  box.appendChild(tg);
   // 版本历史：查看该对象的全部历史版本，并在其中新增/删除指定版本。
   const vs = document.createElement('button'); vs.className = 'ghost sm'; vs.textContent = 'Versions';
   vs.onclick = () => openVersions(key, bucket);
@@ -960,6 +987,20 @@ function objectRow(key, size, etag, modified, versionId, isLatest, deleteMarker,
   box.appendChild(del); td.appendChild(box);
   tr.appendChild(td);
   return tr;
+}
+
+// tagChips 把标签渲染成一组徽标（不含 <td>），供对象表与版本表共用。
+// 没有标签时返回淡化占位符，避免列看起来是空的（分不清"没标签"和"没渲染出来"）。
+function tagChips(tags) {
+  const keys = Object.keys(tags || {}).sort();
+  if (!keys.length) return '<span class="tag-empty">—</span>';
+  return keys.map(k =>
+    '<span class="tag-chip" title="' + esc(k + '=' + tags[k]) + '">' + esc(k) + '</span>').join('');
+}
+
+// tagCell 渲染标签列单元格。
+function tagCell(tags) {
+  return '<td class="tag-cell">' + tagChips(tags) + '</td>';
 }
 
 // shortVersion 把 32 位十六进制版本号压成可读短码；null 版本保持原样。
@@ -1075,9 +1116,10 @@ function renderVersions(versions) {
     sizeTd.textContent = fmtSize(v.size);
     tr.appendChild(sizeTd);
 
-    const etagTd = document.createElement('td');
-    etagTd.innerHTML = '<code>' + esc(String(v.etag || '').slice(0, 12)) + '</code>';
-    tr.appendChild(etagTd);
+    const tagTd = document.createElement('td');
+    tagTd.className = 'tag-cell';
+    tagTd.innerHTML = tagChips(v.tags);
+    tr.appendChild(tagTd);
 
     const modTd = document.createElement('td');
     modTd.className = 'muted';
@@ -1102,6 +1144,10 @@ function renderVersions(versions) {
       const sh = document.createElement('button'); sh.className = 'ghost sm'; sh.textContent = 'Share';
       sh.onclick = () => shareObject(verCtx.key, v.versionId, verCtx.bucket);
       box.appendChild(sh);
+      // 标签按版本存储：这里必须传 v.versionId，否则会改到最新版本上。
+      const tg = document.createElement('button'); tg.className = 'ghost sm'; tg.textContent = 'Tags';
+      tg.onclick = () => openTags(verCtx.key, verCtx.bucket, v.versionId);
+      box.appendChild(tg);
     }
     const del = document.createElement('button'); del.className = 'danger sm'; del.textContent = 'Delete';
     del.onclick = () => deleteVersion(v.versionId);
@@ -1187,11 +1233,106 @@ function closeVersions() {
   verCtx = { key: '', bucket: '' };
 }
 
+/* ---------- 对象标签：查看 / 编辑 / 清空 ---------- */
+
+// 标签弹窗的上下文：对象 key、所属桶、目标版本。
+// versionId 为空表示作用于最新版本（与 S3 的 ?tagging 语义一致）。
+let tagCtx = { key: '', bucket: '', versionId: '' };
+
+// openTags 打开标签编辑弹窗，并拉取当前标签回填。
+async function openTags(key, bucket, versionId) {
+  const b = bucket || currentBucket;
+  if (!b) { setStatus('先选择一个 bucket', 'err'); return; }
+  tagCtx = { key, bucket: b, versionId: versionId || '' };
+  document.getElementById('tagObjectKey').textContent = b + '/' + key;
+  document.getElementById('tagVersion').textContent = versionId ? shortVersion(versionId) : 'latest';
+  const input = document.getElementById('tagInput');
+  input.value = '';
+  input.disabled = true;
+  document.getElementById('tagNote').textContent = '加载中…';
+  document.getElementById('tagModal').classList.add('show');
+  try {
+    const url = '/gos3/admin/buckets/' + encodeURIComponent(b) + '/objects/' + enc(key) +
+      '?tagging=true' + (versionId ? '&versionId=' + encodeURIComponent(versionId) : '');
+    const res = await api('GET', url);
+    const tags = res.tags || {};
+    // 按 key 排序后逐行输出，便于人工核对与编辑。
+    input.value = Object.keys(tags).sort().map(k => k + '=' + tags[k]).join('\n');
+    input.disabled = false;
+    document.getElementById('tagNote').textContent =
+      Object.keys(tags).length ? ('当前 ' + Object.keys(tags).length + ' 个标签') : '该对象还没有标签';
+  } catch (e) {
+    input.disabled = false;
+    document.getElementById('tagNote').textContent = String(e.message || e);
+  }
+}
+
+function closeTags() {
+  document.getElementById('tagModal').classList.remove('show');
+  tagCtx = { key: '', bucket: '', versionId: '' };
+}
+
+// parseTagInput 把「每行 key=value」解析成 map。
+// 非法行（没有 = 或 key 为空）直接报错，避免把用户的笔误静默丢掉。
+function parseTagInput(text) {
+  const out = {};
+  const lines = String(text || '').split('\n');
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    const i = line.indexOf('=');
+    if (i <= 0) throw new Error('标签格式应为 key=value：' + line);
+    const k = line.slice(0, i).trim();
+    const v = line.slice(i + 1).trim();
+    if (!k) throw new Error('标签 key 不能为空：' + line);
+    if (Object.prototype.hasOwnProperty.call(out, k)) throw new Error('标签 key 重复：' + k);
+    out[k] = v;
+  }
+  return out;
+}
+
+// saveTags 保存标签（整体覆盖语义）。
+async function saveTags() {
+  if (!tagCtx.key) return;
+  let tags;
+  try {
+    tags = parseTagInput(document.getElementById('tagInput').value);
+  } catch (e) {
+    setStatus(String(e.message || e), 'err');
+    return;
+  }
+  try {
+    const url = '/gos3/admin/buckets/' + encodeURIComponent(tagCtx.bucket) + '/objects/' + enc(tagCtx.key) +
+      '?tagging=true' + (tagCtx.versionId ? '&versionId=' + encodeURIComponent(tagCtx.versionId) : '');
+    await api('PUT', url, JSON.stringify({ tags: tags }));
+    setStatus('标签已保存（' + Object.keys(tags).length + ' 个）', 'ok');
+    closeTags();
+    refreshAfterVersionChange();
+  } catch (e) { setStatus(String(e.message || e), 'err'); }
+}
+
+// clearTags 清空该版本的全部标签。
+async function clearTags() {
+  if (!tagCtx.key) return;
+  if (!confirm('清空该对象版本的全部标签？')) return;
+  try {
+    const url = '/gos3/admin/buckets/' + encodeURIComponent(tagCtx.bucket) + '/objects/' + enc(tagCtx.key) +
+      '?tagging=true' + (tagCtx.versionId ? '&versionId=' + encodeURIComponent(tagCtx.versionId) : '');
+    await api('DELETE', url);
+    setStatus('标签已清空', 'ok');
+    closeTags();
+    refreshAfterVersionChange();
+  } catch (e) { setStatus(String(e.message || e), 'err'); }
+}
+
 document.getElementById('versionsModal').addEventListener('click', e => {
   if (e.target.id === 'versionsModal') closeVersions();
 });
 document.getElementById('newVersionModal').addEventListener('click', e => {
   if (e.target.id === 'newVersionModal') closeNewVersion();
+});
+document.getElementById('tagModal').addEventListener('click', e => {
+  if (e.target.id === 'tagModal') closeTags();
 });
 
 function catalogMetaQuery(input, prefix, params) {
@@ -1240,7 +1381,7 @@ async function searchObjects(first) {
       tb.innerHTML = '';
       if (!(res.docs || []).length) tb.innerHTML = '<tr><td colspan="7" class="empty">没有匹配对象</td></tr>';
     }
-    (res.docs || []).forEach(d => tb.appendChild(objectRow(d.key, d.size, d.etag, d.modTime, d.versionId, d.isLatest, d.deleteMarker, d.bucket)));
+    (res.docs || []).forEach(d => tb.appendChild(objectRow(d.key, d.size, d.tags, d.modTime, d.versionId, d.isLatest, d.deleteMarker, d.bucket)));
     catalogNextToken = res.nextToken || '';
     document.getElementById('catalogMore').style.display = catalogNextToken ? '' : 'none';
     document.getElementById('catalogScan').textContent = '扫描模式：' + (res.scan || 'n/a') + ' · 扫描 ' + res.scanned + ' 条';

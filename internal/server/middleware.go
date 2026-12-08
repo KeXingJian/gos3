@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/kxj/gos3/internal/api"
 	"github.com/kxj/gos3/internal/sign"
 	"go.opentelemetry.io/otel"
@@ -16,96 +17,103 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-func (s *Server) middleware(next http.Handler, skew time.Duration) http.Handler {
-	h := next
-	h = s.auth(h, skew)
-	h = s.accessLog(h)
-	h = s.requestID(h)
-	h = s.recoverer(h)
-	h = s.tracing(h)
-	return h
-}
-
-func (s *Server) tracing(next http.Handler) http.Handler {
+// tracing 提取上游 W3C trace context 并开启服务端 span。
+func (s *Server) tracing() gin.HandlerFunc {
 	tracer := otel.Tracer("gos3/http")
 	propagator := otel.GetTextMapPropagator()
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
-		ctx, span := tracer.Start(ctx, "HTTP "+r.Method, trace.WithSpanKind(trace.SpanKindServer))
+	return func(c *gin.Context) {
+		ctx := propagator.Extract(c.Request.Context(), propagation.HeaderCarrier(c.Request.Header))
+		ctx, span := tracer.Start(ctx, "HTTP "+c.Request.Method, trace.WithSpanKind(trace.SpanKindServer))
 		defer span.End()
 
-		rw := &responseWriter{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(rw, r.WithContext(ctx))
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
 
+		status := c.Writer.Status()
 		span.SetAttributes(
-			attribute.String("http.request.method", r.Method),
-			attribute.String("url.path", r.URL.Path),
-			attribute.Int("http.response.status_code", rw.status),
+			attribute.String("http.request.method", c.Request.Method),
+			attribute.String("url.path", c.Request.URL.Path),
+			attribute.Int("http.response.status_code", status),
 		)
-		if rw.status >= http.StatusInternalServerError {
-			span.SetStatus(codes.Error, http.StatusText(rw.status))
+		if status >= http.StatusInternalServerError {
+			span.SetStatus(codes.Error, http.StatusText(status))
 		}
-	})
+	}
 }
 
-func (s *Server) recoverer(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// recoverer 兜底 panic，返回 S3 风格的 500 错误。
+func (s *Server) recoverer() gin.HandlerFunc {
+	return func(c *gin.Context) {
 		defer func() {
 			if rec := recover(); rec != nil {
-				s.logger.Error("[gos3: panic-recovered]", "path", r.URL.Path, "panic", rec)
-				api.WriteError(w, r, api.ErrInternalError)
+				s.logger.Error("[gos3: panic-recovered]", "path", c.Request.URL.Path, "panic", rec)
+				api.WriteError(c.Writer, c.Request, api.ErrInternalError)
+				// 中断剩余处理器，避免 panic 后续链路继续写响应体。
+				c.Abort()
 			}
 		}()
-		next.ServeHTTP(w, r)
-	})
+		c.Next()
+	}
 }
 
-func (s *Server) requestID(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// requestID 生成请求 ID，写入 x-amz-request-id 响应头与请求上下文。
+func (s *Server) requestID() gin.HandlerFunc {
+	return func(c *gin.Context) {
 		id := newRequestID()
-		w.Header().Set("x-amz-request-id", id)
-		next.ServeHTTP(w, r.WithContext(api.WithRequestID(r.Context(), id)))
-	})
+		c.Header("x-amz-request-id", id)
+		c.Request = c.Request.WithContext(api.WithRequestID(c.Request.Context(), id))
+		c.Next()
+	}
 }
 
-func (s *Server) accessLog(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// accessLog 记录访问日志。
+func (s *Server) accessLog() gin.HandlerFunc {
+	return func(c *gin.Context) {
 		start := time.Now()
-		rw := &responseWriter{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(rw, r)
-		s.logger.InfoContext(r.Context(), "[gos3: request]",
-			"method", r.Method,
-			"path", r.URL.Path,
-			"status", rw.status,
+		c.Next()
+		s.logger.InfoContext(c.Request.Context(), "[gos3: request]",
+			"method", c.Request.Method,
+			"path", c.Request.URL.Path,
+			"status", c.Writer.Status(),
 			"duration", time.Since(start).String(),
-			"request-id", api.GetRequestID(r.Context()),
+			"request-id", api.GetRequestID(c.Request.Context()),
 		)
-	})
+	}
 }
 
-func (s *Server) auth(next http.Handler, skew time.Duration) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// auth 校验 S3 签名并按 IAM 策略鉴权。公开路径（健康检查/UI/管理接口）跳过。
+//
+// 需要的 IAM 权限直接取自路由表命中的那一行（见 routes.go），
+// 与最终执行的操作同源，不会出现「鉴权放行 A、实际执行 B」的错位。
+func (s *Server) auth(skew time.Duration) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		r := c.Request
 		if isPublicPath(r.URL.Path) {
-			next.ServeHTTP(w, r)
+			c.Next()
 			return
 		}
 		res, err := s.authenticate(r, skew)
 		if err != nil {
-			s.writeAuthError(w, r, err)
+			s.writeAuthError(c.Writer, r, err)
+			c.Abort()
 			return
 		}
-		action, resource := actionAndResource(r)
-		if !s.iam.IsAllowed(res.Credentials.AccessKey, action, resource) {
-			s.logger.Warn("[gos3: access-denied]", "path", r.URL.Path, "access-key", res.Credentials.AccessKey, "action", action)
-			api.WriteError(w, r, api.ErrAccessDenied)
-			return
+		if o, t, ok := resolve(c); ok {
+			action, resource := o.action, iamResource(o.scope, t)
+			if !s.iam.IsAllowed(res.Credentials.AccessKey, action, resource) {
+				s.logger.Warn("[gos3: access-denied]", "path", r.URL.Path, "access-key", res.Credentials.AccessKey, "action", action)
+				api.WriteError(c.Writer, r, api.ErrAccessDenied)
+				c.Abort()
+				return
+			}
 		}
+		// 没有匹配到操作时不做鉴权：该请求最终只会得到 405，不产生副作用。
 		if res.Streaming {
 			r.Body = sign.NewChunkedReader(r.Body, res.SigningKey, res.Scope, res.AmzDate, res.Signature)
 			r.ContentLength = -1
 		}
-		next.ServeHTTP(w, r)
-	})
+		c.Next()
+	}
 }
 
 func (s *Server) authenticate(r *http.Request, skew time.Duration) (sign.Result, error) {
@@ -134,16 +142,6 @@ func (s *Server) writeAuthError(w http.ResponseWriter, r *http.Request, err erro
 		s.logger.Warn("[gos3: auth-failed]", "path", r.URL.Path, "error", err.Error())
 		api.WriteError(w, r, api.ErrAccessDenied)
 	}
-}
-
-type responseWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (rw *responseWriter) WriteHeader(code int) {
-	rw.status = code
-	rw.ResponseWriter.WriteHeader(code)
 }
 
 func newRequestID() string {
