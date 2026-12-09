@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/kxj/gos3/internal/metrics"
@@ -66,178 +65,169 @@ func (h *Handler) adminPresign(w http.ResponseWriter, r *http.Request, sess admi
 	writeJSONStatus(w, http.StatusOK, map[string]any{"url": link, "expires": expires})
 }
 
-// serveAdminBuckets 管理端的 bucket/object 操作（返回 JSON，供 UI 使用）。
-// 依据 path 后缀与 method 分发：
-//   - GET    /gos3/admin/buckets                              列出 bucket
-//   - PUT    /gos3/admin/buckets?name=                        创建 bucket
-//   - DELETE /gos3/admin/buckets/{bucket}                     删除 bucket
-//   - GET    /gos3/admin/buckets/{bucket}/objects[?prefix=&delimiter=&versions=]  列出对象
-//   - GET    /gos3/admin/buckets/{bucket}/objects/{object}[?versionId=]  下载对象内容
-//   - PUT    /gos3/admin/buckets/{bucket}/objects/{object}           上传对象
-//   - DELETE /gos3/admin/buckets/{bucket}/objects/{object}[?versionId=]  删除对象
-func (h *Handler) serveAdminBuckets(w http.ResponseWriter, r *http.Request, rest string) {
-	if rest == "" || rest == "/" {
-		switch r.Method {
-		case http.MethodGet:
-			buckets, err := h.Store.ListBuckets(r.Context())
-			if err != nil {
-				writeAdminError(w, err)
-				return
-			}
-			type bucketView struct {
-				Name    string `json:"name"`
-				Created string `json:"created"`
-			}
-			out := make([]bucketView, 0, len(buckets))
-			for _, b := range buckets {
-				out = append(out, bucketView{Name: b.Name, Created: b.Created.UTC().Format(time.RFC3339)})
-			}
-			writeJSONStatus(w, http.StatusOK, out)
-		case http.MethodPut:
-			if err := h.Store.MakeBucket(r.Context(), r.URL.Query().Get("name")); err != nil {
-				writeAdminError(w, err)
-				return
-			}
-			writeJSONStatus(w, http.StatusOK, map[string]string{"status": "ok"})
-		default:
-			w.WriteHeader(http.StatusMethodNotAllowed)
-		}
+// adminListBuckets 列出全部 bucket（管理端控制台用）。
+func (h *Handler) adminListBuckets(w http.ResponseWriter, r *http.Request) {
+	buckets, err := h.Store.ListBuckets(r.Context())
+	if err != nil {
+		writeAdminError(w, err)
 		return
 	}
+	type bucketView struct {
+		Name    string `json:"name"`
+		Created string `json:"created"`
+	}
+	out := make([]bucketView, 0, len(buckets))
+	for _, b := range buckets {
+		out = append(out, bucketView{Name: b.Name, Created: b.Created.UTC().Format(time.RFC3339)})
+	}
+	writeJSONStatus(w, http.StatusOK, out)
+}
 
-	rest = strings.TrimPrefix(rest, "/")
-	bucket, tail, _ := strings.Cut(rest, "/")
-	if tail == "" {
-		if r.Method != http.MethodDelete {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
+// adminCreateBucket 创建 bucket。PUT /buckets?name=
+func (h *Handler) adminCreateBucket(w http.ResponseWriter, r *http.Request) {
+	if err := h.Store.MakeBucket(r.Context(), r.URL.Query().Get("name")); err != nil {
+		writeAdminError(w, err)
+		return
+	}
+	writeJSONStatus(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// adminDeleteBucket 删除 bucket。DELETE /buckets/{bucket}
+func (h *Handler) adminDeleteBucket(w http.ResponseWriter, r *http.Request, bucket string) {
+	if err := h.Store.DeleteBucket(r.Context(), bucket); err != nil {
+		writeAdminError(w, err)
+		return
+	}
+	writeJSONStatus(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// adminListObjects 列出 bucket 下的对象；?versions=true 时列出全部版本。
+func (h *Handler) adminListObjects(w http.ResponseWriter, r *http.Request, bucket string) {
+	q := r.URL.Query()
+	maxKeys := 100
+	if v := q.Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			maxKeys = n
+			if maxKeys > 1000 {
+				maxKeys = 1000
+			}
 		}
-		if err := h.Store.DeleteBucket(r.Context(), bucket); err != nil {
+	}
+	opts := store.ListOptions{
+		Prefix:    q.Get("prefix"),
+		Delimiter: q.Get("delimiter"),
+		Marker:    q.Get("marker"),
+		MaxKeys:   maxKeys,
+		// 版本游标：与 marker 配合，从同一 key 内的下一个版本继续。
+		VersionIDMarker: q.Get("versionIdMarker"),
+	}
+	// ?versions=true 时列出对象的所有版本（含删除标记），供 UI 展示版本历史。
+	if allVersions, err := strconv.ParseBool(q.Get("versions")); err == nil && allVersions {
+		h.adminListVersions(w, r, bucket, opts)
+		return
+	}
+	// 优先走内存 LSM 索引（catalog 启用时），否则退回暴力遍历 sidecar。
+	var res store.ListObjectsResult
+	if h.Catalog != nil {
+		res = h.Catalog.List(bucket, opts)
+	} else {
+		var err error
+		res, err = h.Store.ListObjects(r.Context(), bucket, opts)
+		if err != nil {
 			writeAdminError(w, err)
 			return
 		}
-		writeJSONStatus(w, http.StatusOK, map[string]string{"status": "ok"})
-		return
 	}
+	type objectView struct {
+		Key       string            `json:"key"`
+		Size      int64             `json:"size"`
+		ETag      string            `json:"etag"`
+		Tags      map[string]string `json:"tags,omitempty"`
+		Modified  string            `json:"modified"`
+		VersionID string            `json:"versionId"`
+	}
+	out := struct {
+		Objects     []objectView `json:"objects"`
+		Prefixes    []string     `json:"prefixes"`
+		IsTruncated bool         `json:"isTruncated"`
+		NextMarker  string       `json:"nextMarker,omitempty"`
+	}{Objects: []objectView{}, Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextMarker}
+	for _, o := range res.Objects {
+		out.Objects = append(out.Objects, objectView{
+			Key: o.Name, Size: o.Size, ETag: o.ETag, Tags: o.Tags,
+			Modified: o.ModTime.UTC().Format(time.RFC3339), VersionID: o.VersionID,
+		})
+	}
+	writeJSONStatus(w, http.StatusOK, out)
+}
 
-	// 严格匹配 objects / objects/...；ServeAdmin 已先行拒绝未识别路由，
-	// 这里再兜一层，避免 /bucket/objectsfoo 被当成对象 "foo"。
-	if tail != "objects" && !strings.HasPrefix(tail, "objects/") {
-		http.NotFound(w, r)
+// adminGetObject 下载对象；带 ?tagging 时读取对象标签。
+func (h *Handler) adminGetObject(w http.ResponseWriter, r *http.Request, bucket, object string) {
+	// "/objects/" 与 "/objects" 等价，都表示列举 bucket 内对象。
+	if object == "" {
+		h.adminListObjects(w, r, bucket)
 		return
 	}
-	tail = strings.TrimPrefix(tail, "objects")
-	tail = strings.TrimPrefix(tail, "/")
-	if tail == "" {
-		if r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		q := r.URL.Query()
-		maxKeys := 100
-		if v := q.Get("limit"); v != "" {
-			if n, err := strconv.Atoi(v); err == nil && n > 0 {
-				maxKeys = n
-				if maxKeys > 1000 {
-					maxKeys = 1000
-				}
-			}
-		}
-		opts := store.ListOptions{
-			Prefix:    q.Get("prefix"),
-			Delimiter: q.Get("delimiter"),
-			Marker:    q.Get("marker"),
-			MaxKeys:   maxKeys,
-			// 版本游标：与 marker 配合，从同一 key 内的下一个版本继续。
-			VersionIDMarker: q.Get("versionIdMarker"),
-		}
-		// ?versions=true 时列出对象的所有版本（含删除标记），供 UI 展示版本历史。
-		if allVersions, err := strconv.ParseBool(q.Get("versions")); err == nil && allVersions {
-			h.adminListVersions(w, r, bucket, opts)
-			return
-		}
-		// 优先走内存 LSM 索引（catalog 启用时），否则退回暴力遍历 sidecar。
-		var res store.ListObjectsResult
-		if h.Catalog != nil {
-			res = h.Catalog.List(bucket, opts)
-		} else {
-			var err error
-			res, err = h.Store.ListObjects(r.Context(), bucket, opts)
-			if err != nil {
-				writeAdminError(w, err)
-				return
-			}
-		}
-		type objectView struct {
-			Key       string            `json:"key"`
-			Size      int64             `json:"size"`
-			ETag      string            `json:"etag"`
-			Tags      map[string]string `json:"tags,omitempty"`
-			Modified  string            `json:"modified"`
-			VersionID string            `json:"versionId"`
-		}
-		out := struct {
-			Objects     []objectView `json:"objects"`
-			Prefixes    []string     `json:"prefixes"`
-			IsTruncated bool         `json:"isTruncated"`
-			NextMarker  string       `json:"nextMarker,omitempty"`
-		}{Objects: []objectView{}, Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextMarker}
-		for _, o := range res.Objects {
-			out.Objects = append(out.Objects, objectView{
-				Key: o.Name, Size: o.Size, ETag: o.ETag, Tags: o.Tags,
-				Modified: o.ModTime.UTC().Format(time.RFC3339), VersionID: o.VersionID,
-			})
-		}
-		writeJSONStatus(w, http.StatusOK, out)
-		return
-	}
-
-	object := tail
-	// ?tagging=true 时走对象标签子资源：GET 查标签、PUT 覆盖标签、DELETE 清空标签。
-	// 与 S3 的 /{bucket}/{object}?tagging 语义一致，但走管理端 Basic 鉴权。
 	if r.URL.Query().Has("tagging") {
 		h.adminObjectTagging(w, r, bucket, object)
 		return
 	}
-	switch r.Method {
-	case http.MethodGet:
-		versionID := r.URL.Query().Get("versionId")
-		rc, info, err := h.Store.GetObject(r.Context(), bucket, object, versionID)
-		if err != nil {
-			h.writeStoreError(w, r, err)
-			return
-		}
-		defer rc.Close()
-		w.Header().Set("Content-Type", info.ContentType)
-		w.Header().Set("ETag", quoteETag(info.ETag))
-		w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
-		if info.VersionID != "" {
-			w.Header().Set("x-amz-version-id", info.VersionID)
-		}
-		_, _ = io.Copy(w, rc)
-	case http.MethodPut:
-		start := time.Now()
-		info, err := h.Store.PutObject(r.Context(), bucket, object, r.Body, r.ContentLength, objectContentType(r), userMetadata(r))
-		tags := map[string]string{"op": "put_object"}
-		metrics.Observe("gos3_http", tags, time.Since(start))
-		if err != nil {
-			metrics.Add("gos3_http", tags, "errors", 1)
-			h.writeStoreError(w, r, err)
-			return
-		}
-		metrics.Add("gos3_http", tags, "bytes", uint64(info.Size))
-		writeJSONStatus(w, http.StatusOK, map[string]string{"etag": info.ETag, "versionId": info.VersionID})
-	case http.MethodDelete:
-		versionID := r.URL.Query().Get("versionId")
-		res, err := h.Store.DeleteObject(r.Context(), bucket, object, versionID)
-		if err != nil {
-			h.writeStoreError(w, r, err)
-			return
-		}
-		writeJSONStatus(w, http.StatusOK, map[string]string{"status": "ok", "versionId": res.VersionID})
-	default:
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	versionID := r.URL.Query().Get("versionId")
+	rc, info, err := h.Store.GetObject(r.Context(), bucket, object, versionID)
+	if err != nil {
+		h.writeStoreError(w, r, err)
+		return
 	}
+	defer rc.Close()
+	w.Header().Set("Content-Type", info.ContentType)
+	w.Header().Set("ETag", quoteETag(info.ETag))
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
+	if info.VersionID != "" {
+		w.Header().Set("x-amz-version-id", info.VersionID)
+	}
+	_, _ = io.Copy(w, rc)
+}
+
+// adminPutObject 上传对象；带 ?tagging 时覆盖对象标签。
+func (h *Handler) adminPutObject(w http.ResponseWriter, r *http.Request, bucket, object string) {
+	if object == "" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL.Query().Has("tagging") {
+		h.adminObjectTagging(w, r, bucket, object)
+		return
+	}
+	start := time.Now()
+	info, err := h.Store.PutObject(r.Context(), bucket, object, r.Body, r.ContentLength, objectContentType(r), userMetadata(r))
+	tags := map[string]string{"op": "put_object"}
+	metrics.Observe("gos3_http", tags, time.Since(start))
+	if err != nil {
+		metrics.Add("gos3_http", tags, "errors", 1)
+		h.writeStoreError(w, r, err)
+		return
+	}
+	metrics.Add("gos3_http", tags, "bytes", uint64(info.Size))
+	writeJSONStatus(w, http.StatusOK, map[string]string{"etag": info.ETag, "versionId": info.VersionID})
+}
+
+// adminDeleteObject 删除对象；带 ?tagging 时清空对象标签。
+func (h *Handler) adminDeleteObject(w http.ResponseWriter, r *http.Request, bucket, object string) {
+	if object == "" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL.Query().Has("tagging") {
+		h.adminObjectTagging(w, r, bucket, object)
+		return
+	}
+	versionID := r.URL.Query().Get("versionId")
+	res, err := h.Store.DeleteObject(r.Context(), bucket, object, versionID)
+	if err != nil {
+		h.writeStoreError(w, r, err)
+		return
+	}
+	writeJSONStatus(w, http.StatusOK, map[string]string{"status": "ok", "versionId": res.VersionID})
 }
 
 // adminObjectTagging 管理端的对象标签子资源（控制台「编辑标签」用）。

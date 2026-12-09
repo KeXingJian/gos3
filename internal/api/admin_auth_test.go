@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/kxj/gos3/internal/auth"
 	"github.com/kxj/gos3/internal/iam"
 )
@@ -27,11 +28,19 @@ func newAdminTestHandler(t *testing.T) *Handler {
 	return &Handler{IAM: store, RootUser: "root", RootPass: "rootpass", Logger: log}
 }
 
+// adminEngine 构造只挂管理路由的 gin 引擎，让测试覆盖真实的注册结果。
+func adminEngine(h *Handler) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	h.RegisterAdminRoutes(engine.Group("/gos3/admin"))
+	return engine
+}
+
 func doAdmin(h *Handler, method, target, user, pass string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, target, nil)
 	req.SetBasicAuth(user, pass)
 	rec := httptest.NewRecorder()
-	h.ServeAdmin(rec, req)
+	adminEngine(h).ServeHTTP(rec, req)
 	return rec
 }
 

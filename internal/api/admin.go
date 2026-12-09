@@ -22,96 +22,9 @@ type adminSession struct {
 	Root        bool
 }
 
-// ServeAdmin 分发管理接口 /gos3/admin/*。使用 HTTP Basic 鉴权：
-//   - root 可访问全部接口；
-//   - 普通 IAM 用户可登录控制台（whoami），访问 buckets/objects/presign 时
-//     按该用户的 S3 策略逐操作授权（ListAllMyBuckets/CreateBucket/ListBucket/...）；
-//   - users/policies/attach/detach 仍仅限 root，避免普通用户提权。
-//
-// 路由表：
-//   - GET            /gos3/admin/whoami       当前身份（控制台登录用）
-//   - GET|PUT|DELETE /gos3/admin/users        用户管理（仅 root）
-//   - GET|PUT|DELETE /gos3/admin/policies     策略管理（仅 root）
-//   - PUT            /gos3/admin/attach       给用户绑定策略（仅 root）
-//   - PUT            /gos3/admin/detach       解绑策略（仅 root）
-//   - GET            /gos3/admin/presign      生成预签名下载 URL（需 s3:GetObject）
-//   - GET            /gos3/admin/versions     列出单个对象的历史版本（需 s3:ListBucketVersions）
-//   - GET            /gos3/admin/catalog/search|stats|status  元数据检索（仅 root）
-//   - POST           /gos3/admin/catalog/reindex               全量重建索引（仅 root）
-//   - /gos3/admin/buckets...                  管理端 bucket/object 操作（按策略授权）
-//
-// 命中该前缀即返回 true（表示已处理）。
-func (h *Handler) ServeAdmin(w http.ResponseWriter, r *http.Request) bool {
-	if !strings.HasPrefix(r.URL.Path, "/gos3/admin/") {
-		return false
-	}
-	if h.IAM == nil {
-		writeJSONStatus(w, http.StatusInternalServerError, map[string]string{"error": "iam not configured"})
-		return true
-	}
-	sess, ok := h.adminSession(r)
-	if !ok {
-		WriteError(w, r, ErrAccessDenied)
-		return true
-	}
-	p := r.URL.Path
-	switch {
-	case p == "/gos3/admin/whoami":
-		writeJSONStatus(w, http.StatusOK, map[string]any{"accessKey": sess.AccessKey, "root": sess.Root})
-	case p == "/gos3/admin/users":
-		if !sess.Root {
-			writeAdminForbidden(w)
-			return true
-		}
-		h.adminUsers(w, r)
-	case p == "/gos3/admin/policies":
-		if !sess.Root {
-			writeAdminForbidden(w)
-			return true
-		}
-		h.adminPolicies(w, r)
-	case p == "/gos3/admin/attach":
-		if !sess.Root {
-			writeAdminForbidden(w)
-			return true
-		}
-		h.adminAttach(w, r)
-	case p == "/gos3/admin/detach":
-		if !sess.Root {
-			writeAdminForbidden(w)
-			return true
-		}
-		h.adminDetach(w, r)
-	case p == "/gos3/admin/presign":
-		h.adminPresign(w, r, sess)
-	case p == "/gos3/admin/versions":
-		h.adminObjectVersions(w, r, sess)
-	case strings.HasPrefix(p, "/gos3/admin/catalog/"):
-		if !sess.Root {
-			writeAdminForbidden(w)
-			return true
-		}
-		h.adminCatalog(w, r)
-	case strings.HasPrefix(p, "/gos3/admin/buckets"):
-		rest := strings.TrimPrefix(p, "/gos3/admin/buckets")
-		// 只放行能明确映射到 S3 action 的路由：未识别路径直接 404，
-		// 避免下层宽松解析把它当成对象路径而绕过策略授权。
-		action, resource, routed := adminBucketAction(r.Method, rest, r.URL.Query())
-		if !routed {
-			http.NotFound(w, r)
-			return true
-		}
-		if !h.IAM.IsAllowed(sess.AccessKey, action, resource) {
-			h.Logger.Warn("[gos3: admin-access-denied]",
-				"access-key", sess.AccessKey, "action", action, "resource", resource)
-			WriteError(w, r, ErrAccessDenied)
-			return true
-		}
-		h.serveAdminBuckets(w, r, rest)
-	default:
-		http.NotFound(w, r)
-	}
-	return true
+// adminWhoami 返回当前登录身份（控制台登录用）。
+func (h *Handler) adminWhoami(w http.ResponseWriter, sess adminSession) {
+	writeJSONStatus(w, http.StatusOK, map[string]any{"accessKey": sess.AccessKey, "root": sess.Root})
 }
 
 // adminSession 校验管理接口的 Basic 凭据：先认 root，再认已启用的 IAM 用户。

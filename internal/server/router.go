@@ -23,7 +23,6 @@ var allMethods = []string{
 //	gin 引擎 -> 中间件链（tracing/recoverer/requestID/accessLog/auth）
 //	         -> resolve() 按路由表解析出「命中的操作 + S3 目标」
 //	         -> op.handle 调用 internal/api 的 S3 接口
-//
 // auth 中间件与最终分发都用同一个 resolve()，因此
 // 「鉴权用的权限」与「实际执行的操作」永远来自同一张表，不会走偏。
 
@@ -44,11 +43,6 @@ func newEngine() *gin.Engine {
 	r := gin.New()
 	// 尾部不补斜杆,否则那会破坏签名校验（重定向后客户端不会重新签名），故关闭。
 	r.RedirectTrailingSlash = false
-	// 不能开启 gin 的 HandleMethodNotAllowed：它会对每个 HTTP 方法的路由树各做一次
-	// 查找，并把回溯记录追加到长度上限为 maxSections（路由中最多的 '/' 数）的切片里。
-	// 静态路由与根级通配路由共存时（如 "/healthz/"），每个方法树都会追加一条记录，
-	// 切片越界 panic，且发生在中间件之前、无法被兜底捕获。
-	// 因此改为在路由表里显式注册全部标准方法，由表驱动地返回 405。
 	r.HandleMethodNotAllowed = false
 	return r
 }
@@ -68,8 +62,6 @@ func (s *Server) registerPublicRoutes(r *gin.Engine) {
 	r.Any("/healthz", func(c *gin.Context) {
 		s.api.Health(c.Writer, c.Request)
 	})
-	// gin 不允许 catch-all 与同层静态路由共存，故统一用 catch-all 再按参数分流：
-	// /minio/health/ready、/minio/health/cluster 有专用语义，其余按存活检查处理。
 	r.Any("/minio/health/*p", func(c *gin.Context) {
 		switch strings.TrimPrefix(c.Param("p"), "/") {
 		case "ready":
@@ -86,13 +78,11 @@ func (s *Server) registerPublicRoutes(r *gin.Engine) {
 	r.Any("/ui/", func(c *gin.Context) {
 		s.api.ServeUI(c.Writer, c.Request)
 	})
-	r.Any("/gos3/admin/*p", func(c *gin.Context) {
-		s.api.ServeAdmin(c.Writer, c.Request)
-	})
+	// 管理接口完全交给 gin 路由，挂载逻辑见 admin_routes.go。
+	s.api.RegisterAdminRoutes(r.Group("/gos3/admin"))
 }
 
 // registerS3Routes 把路由表编译成 gin 路由。
-//
 // 表里出现过的「方法 + 路径」注册为真实路由；其余标准方法注册为 405
 // （gin 的 HandleMethodNotAllowed 会 panic，见 newEngine 的注释）。
 func (s *Server) registerS3Routes(r *gin.Engine) {
@@ -135,7 +125,6 @@ func (s *Server) methodNotAllowed(c *gin.Context) {
 }
 
 // resolve 按路由表解析本次请求命中的操作与 S3 目标。
-//
 // 鉴权中间件与最终分发都调用它，保证两边看到的是同一张表的同一行。
 func resolve(c *gin.Context) (op, s3Target, bool) {
 	spec, ok := specOf(c.FullPath())

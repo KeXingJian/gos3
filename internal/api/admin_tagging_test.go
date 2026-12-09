@@ -44,7 +44,7 @@ func doAdminBody(h *Handler, method, target, body, user, pass string) *httptest.
 	req := httptest.NewRequest(method, target, strings.NewReader(body))
 	req.SetBasicAuth(user, pass)
 	rec := httptest.NewRecorder()
-	h.ServeAdmin(rec, req)
+	adminEngine(h).ServeHTTP(rec, req)
 	return rec
 }
 

@@ -15,206 +15,202 @@ import (
 	"github.com/kxj/gos3/internal/metrics"
 )
 
-// adminCatalog 处理 /gos3/admin/catalog/*。
-//
-//	GET  /gos3/admin/catalog/search   查询对象元数据
-//	GET  /gos3/admin/catalog/stats    按 contentType / sizeBucket / bucket 聚合
-//	GET  /gos3/admin/catalog/status   索引运行状态
-//	POST /gos3/admin/catalog/reindex  从 sidecar 全量重建索引
-func (h *Handler) adminCatalog(w http.ResponseWriter, r *http.Request) {
+// catalogReady 确认元数据检索已启用；未启用时返回 503。
+func (h *Handler) catalogReady(w http.ResponseWriter) bool {
 	if h.Catalog == nil {
 		writeJSONStatus(w, http.StatusServiceUnavailable,
 			map[string]string{"error": "catalog is not enabled (start server with -catalog)"})
+		return false
+	}
+	return true
+}
+
+// adminCatalogSearch 查询对象元数据。GET /gos3/admin/catalog/search
+func (h *Handler) adminCatalogSearch(w http.ResponseWriter, r *http.Request) {
+	if !h.catalogReady(w) {
 		return
 	}
+	f, err := parseCatalogFilter(r.URL.Query())
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+	start := time.Now()
+	res, err := h.Catalog.Search(f)
+	tags := map[string]string{"op": "catalog_search"}
+	metrics.Observe("gos3_http", tags, time.Since(start))
+	if err != nil {
+		metrics.Add("gos3_http", tags, "errors", 1)
+		writeCatalogError(w, err)
+		return
+	}
+	w.Header().Set("X-Gos3-Catalog-Gen", strconv.FormatUint(res.Gen, 10))
+	w.Header().Set("X-Gos3-Catalog-Scan", res.Scan)
+	writeJSONStatus(w, http.StatusOK, res)
+}
 
-	switch r.URL.Path {
-	case "/gos3/admin/catalog/search":
-		if r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		f, err := parseCatalogFilter(r.URL.Query())
-		if err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-		start := time.Now()
+// adminCatalogStats 按 contentType / sizeBucket / bucket 聚合。GET /gos3/admin/catalog/stats
+func (h *Handler) adminCatalogStats(w http.ResponseWriter, r *http.Request) {
+	if !h.catalogReady(w) {
+		return
+	}
+	opts, err := parseCatalogStats(r.URL.Query())
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+	start := time.Now()
+	res, err := h.Catalog.Stats(opts)
+	tags := map[string]string{"op": "catalog_stats"}
+	metrics.Observe("gos3_http", tags, time.Since(start))
+	if err != nil {
+		metrics.Add("gos3_http", tags, "errors", 1)
+		writeCatalogError(w, err)
+		return
+	}
+	w.Header().Set("X-Gos3-Catalog-Gen", strconv.FormatUint(res.Gen, 10))
+	writeJSONStatus(w, http.StatusOK, res)
+}
+
+// adminCatalogSQL 执行受限 SQL 查询。POST /gos3/admin/catalog/sql
+func (h *Handler) adminCatalogSQL(w http.ResponseWriter, r *http.Request) {
+	if !h.catalogReady(w) {
+		return
+	}
+	var req struct {
+		Query string `json:"query"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err := decoder.Decode(&req); err != nil || strings.TrimSpace(req.Query) == "" {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "invalid SQL request"})
+		return
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "invalid SQL request"})
+		return
+	}
+	query, err := catalog.ParseSQL(req.Query)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+	filters := query.Alternatives
+	if len(filters) == 0 {
+		filters = []catalog.Filter{query.Filter}
+	}
+	for i := range filters {
+		filters[i].Tag = mergeStringMaps(filters[i].Tag, query.RequiredTags)
+		filters[i].Meta = mergeStringMaps(filters[i].Meta, query.RequiredMeta)
+		filters[i].Limit = catalog.MaxLimit
+	}
+	seen := make(map[string]struct{})
+	var docs []catalog.Doc
+	var gen uint64
+	var scan string
+	sqlTags := map[string]string{"op": "catalog_sql"}
+	sqlStart := time.Now()
+	for _, f := range filters {
 		res, err := h.Catalog.Search(f)
-		tags := map[string]string{"op": "catalog_search"}
-		metrics.Observe("gos3_http", tags, time.Since(start))
 		if err != nil {
-			metrics.Add("gos3_http", tags, "errors", 1)
+			metrics.Observe("gos3_http", sqlTags, time.Since(sqlStart))
+			metrics.Add("gos3_http", sqlTags, "errors", 1)
 			writeCatalogError(w, err)
 			return
 		}
-		w.Header().Set("X-Gos3-Catalog-Gen", strconv.FormatUint(res.Gen, 10))
-		w.Header().Set("X-Gos3-Catalog-Scan", res.Scan)
-		writeJSONStatus(w, http.StatusOK, res)
-
-	case "/gos3/admin/catalog/stats":
-		if r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		opts, err := parseCatalogStats(r.URL.Query())
-		if err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-		start := time.Now()
-		res, err := h.Catalog.Stats(opts)
-		tags := map[string]string{"op": "catalog_stats"}
-		metrics.Observe("gos3_http", tags, time.Since(start))
-		if err != nil {
-			metrics.Add("gos3_http", tags, "errors", 1)
-			writeCatalogError(w, err)
-			return
-		}
-		w.Header().Set("X-Gos3-Catalog-Gen", strconv.FormatUint(res.Gen, 10))
-		writeJSONStatus(w, http.StatusOK, res)
-
-	case "/gos3/admin/catalog/sql":
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		var req struct {
-			Query string `json:"query"`
-		}
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
-		if err := decoder.Decode(&req); err != nil || strings.TrimSpace(req.Query) == "" {
-			writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "invalid SQL request"})
-			return
-		}
-		var trailing any
-		if err := decoder.Decode(&trailing); err != io.EOF {
-			writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "invalid SQL request"})
-			return
-		}
-		query, err := catalog.ParseSQL(req.Query)
-		if err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-		filters := query.Alternatives
-		if len(filters) == 0 {
-			filters = []catalog.Filter{query.Filter}
-		}
-		for i := range filters {
-			filters[i].Tag = mergeStringMaps(filters[i].Tag, query.RequiredTags)
-			filters[i].Meta = mergeStringMaps(filters[i].Meta, query.RequiredMeta)
-			filters[i].Limit = catalog.MaxLimit
-		}
-		seen := make(map[string]struct{})
-		var docs []catalog.Doc
-		var gen uint64
-		var scan string
-		sqlTags := map[string]string{"op": "catalog_sql"}
-		sqlStart := time.Now()
-		for _, f := range filters {
-			res, err := h.Catalog.Search(f)
-			if err != nil {
-				metrics.Observe("gos3_http", sqlTags, time.Since(sqlStart))
-				metrics.Add("gos3_http", sqlTags, "errors", 1)
-				writeCatalogError(w, err)
-				return
-			}
-			gen, scan = res.Gen, res.Scan
-			for _, d := range res.Docs {
-				id := d.Bucket + "\x00" + d.Key + "\x00" + d.VersionID
-				if _, ok := seen[id]; ok {
-					continue
-				}
-				seen[id] = struct{}{}
-				docs = append(docs, d)
-			}
-		}
-		metrics.Observe("gos3_http", sqlTags, time.Since(sqlStart))
-		sort.Slice(docs, func(i, j int) bool {
-			if docs[i].Bucket != docs[j].Bucket {
-				return docs[i].Bucket < docs[j].Bucket
-			}
-			if docs[i].Key != docs[j].Key {
-				return docs[i].Key < docs[j].Key
-			}
-			return docs[i].VersionID < docs[j].VersionID
-		})
-		if len(docs) > query.Filter.Limit+1 {
-			docs = docs[:query.Filter.Limit+1]
-		}
-		truncated := len(docs) > query.Filter.Limit
-		if truncated {
-			docs = docs[:query.Filter.Limit]
-		}
-		rows := make([]map[string]any, 0, len(docs))
-		for _, d := range docs {
-			row := make(map[string]any)
-			if query.Count {
+		gen, scan = res.Gen, res.Scan
+		for _, d := range res.Docs {
+			id := d.Bucket + "\x00" + d.Key + "\x00" + d.VersionID
+			if _, ok := seen[id]; ok {
 				continue
 			}
-			for _, col := range query.Columns {
-				switch {
-				case col == "*":
-					row = map[string]any{"bucket": d.Bucket, "key": d.Key, "versionId": d.VersionID, "size": d.Size, "etag": d.ETag, "contentType": d.ContentType, "modTime": d.ModTime, "isLatest": d.IsLatest, "deleteMarker": d.DeleteMarker}
-				case strings.EqualFold(col, "bucket"):
-					row["bucket"] = d.Bucket
-				case strings.EqualFold(col, "key"):
-					row[col] = d.Key
-				case strings.EqualFold(col, "size"):
-					row["size"] = d.Size
-				case strings.EqualFold(col, "etag"):
-					row["etag"] = d.ETag
-				case strings.EqualFold(col, "contenttype"):
-					row["contentType"] = d.ContentType
-				case strings.EqualFold(col, "modtime"):
-					row["modTime"] = d.ModTime
-				case strings.EqualFold(col, "versionid"):
-					row["versionId"] = d.VersionID
-				case strings.EqualFold(col, "islatest"):
-					row["isLatest"] = d.IsLatest
-				case strings.EqualFold(col, "deletemarker"):
-					row["deleteMarker"] = d.DeleteMarker
-				case strings.HasPrefix(strings.ToLower(col), "meta."):
-					row[col] = d.UserMeta[col[5:]]
-				case strings.HasPrefix(strings.ToLower(col), "tag."):
-					row[col] = d.Tags[col[4:]]
-				}
-			}
-			rows = append(rows, row)
+			seen[id] = struct{}{}
+			docs = append(docs, d)
 		}
-		var result any = map[string]any{"gen": gen, "scan": scan, "columns": query.Columns, "rows": rows, "count": len(docs), "truncated": truncated}
-		if query.Count {
-			result = map[string]any{"gen": gen, "scan": scan, "count": len(docs), "truncated": truncated}
-		}
-		w.Header().Set("X-Gos3-Catalog-Gen", strconv.FormatUint(gen, 10))
-		w.Header().Set("X-Gos3-Catalog-Scan", scan)
-		writeJSONStatus(w, http.StatusOK, result)
-
-	case "/gos3/admin/catalog/status":
-		if r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		writeJSONStatus(w, http.StatusOK, h.Catalog.Status())
-
-	case "/gos3/admin/catalog/reindex":
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		if err := h.Catalog.Rebuild(); err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-		if h.Logger != nil {
-			h.Logger.Info("[gos3: catalog-rebuild]")
-		}
-		writeJSONStatus(w, http.StatusOK, map[string]string{"status": "ok"})
-
-	default:
-		http.NotFound(w, r)
 	}
+	metrics.Observe("gos3_http", sqlTags, time.Since(sqlStart))
+	sort.Slice(docs, func(i, j int) bool {
+		if docs[i].Bucket != docs[j].Bucket {
+			return docs[i].Bucket < docs[j].Bucket
+		}
+		if docs[i].Key != docs[j].Key {
+			return docs[i].Key < docs[j].Key
+		}
+		return docs[i].VersionID < docs[j].VersionID
+	})
+	if len(docs) > query.Filter.Limit+1 {
+		docs = docs[:query.Filter.Limit+1]
+	}
+	truncated := len(docs) > query.Filter.Limit
+	if truncated {
+		docs = docs[:query.Filter.Limit]
+	}
+	rows := make([]map[string]any, 0, len(docs))
+	for _, d := range docs {
+		row := make(map[string]any)
+		if query.Count {
+			continue
+		}
+		for _, col := range query.Columns {
+			switch {
+			case col == "*":
+				row = map[string]any{"bucket": d.Bucket, "key": d.Key, "versionId": d.VersionID, "size": d.Size, "etag": d.ETag, "contentType": d.ContentType, "modTime": d.ModTime, "isLatest": d.IsLatest, "deleteMarker": d.DeleteMarker}
+			case strings.EqualFold(col, "bucket"):
+				row["bucket"] = d.Bucket
+			case strings.EqualFold(col, "key"):
+				row[col] = d.Key
+			case strings.EqualFold(col, "size"):
+				row["size"] = d.Size
+			case strings.EqualFold(col, "etag"):
+				row["etag"] = d.ETag
+			case strings.EqualFold(col, "contenttype"):
+				row["contentType"] = d.ContentType
+			case strings.EqualFold(col, "modtime"):
+				row["modTime"] = d.ModTime
+			case strings.EqualFold(col, "versionid"):
+				row["versionId"] = d.VersionID
+			case strings.EqualFold(col, "islatest"):
+				row["isLatest"] = d.IsLatest
+			case strings.EqualFold(col, "deletemarker"):
+				row["deleteMarker"] = d.DeleteMarker
+			case strings.HasPrefix(strings.ToLower(col), "meta."):
+				row[col] = d.UserMeta[col[5:]]
+			case strings.HasPrefix(strings.ToLower(col), "tag."):
+				row[col] = d.Tags[col[4:]]
+			}
+		}
+		rows = append(rows, row)
+	}
+	var result any = map[string]any{"gen": gen, "scan": scan, "columns": query.Columns, "rows": rows, "count": len(docs), "truncated": truncated}
+	if query.Count {
+		result = map[string]any{"gen": gen, "scan": scan, "count": len(docs), "truncated": truncated}
+	}
+	w.Header().Set("X-Gos3-Catalog-Gen", strconv.FormatUint(gen, 10))
+	w.Header().Set("X-Gos3-Catalog-Scan", scan)
+	writeJSONStatus(w, http.StatusOK, result)
+}
+
+// adminCatalogStatus 索引运行状态。GET /gos3/admin/catalog/status
+func (h *Handler) adminCatalogStatus(w http.ResponseWriter, r *http.Request) {
+	if !h.catalogReady(w) {
+		return
+	}
+	writeJSONStatus(w, http.StatusOK, h.Catalog.Status())
+}
+
+// adminCatalogReindex 从 sidecar 全量重建索引。POST /gos3/admin/catalog/reindex
+func (h *Handler) adminCatalogReindex(w http.ResponseWriter, r *http.Request) {
+	if !h.catalogReady(w) {
+		return
+	}
+	if err := h.Catalog.Rebuild(); err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+	if h.Logger != nil {
+		h.Logger.Info("[gos3: catalog-rebuild]")
+	}
+	writeJSONStatus(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func parseCatalogFilter(q url.Values) (catalog.Filter, error) {

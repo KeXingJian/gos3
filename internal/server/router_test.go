@@ -303,8 +303,8 @@ func assertRouteTable(t *testing.T, h http.Handler) {
 	if rec := do(http.MethodGet, "/gos3/admin", ""); rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "NoSuchKey") {
 		t.Fatalf("GET /gos3/admin => %d %q", rec.Code, rec.Body.String())
 	}
-	// 管理接口的未知子路径在鉴权通过后返回 404。
-	if rec := do(http.MethodGet, "/gos3/admin/nope", ""); rec.Code != http.StatusForbidden {
+	// 管理接口的未知子路径不再走兜底分发，直接由 gin 返回 404。
+	if rec := do(http.MethodGet, "/gos3/admin/nope", ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("GET /gos3/admin/nope => %d %q", rec.Code, rec.Body.String())
 	}
 
