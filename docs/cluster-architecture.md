@@ -85,8 +85,8 @@ flowchart TB
 
 | 服务 | 命令要点 | 端口 | 数据卷 |
 | --- | --- | --- | --- |
-| `node1` | `-address :9000 -grpc-address :9001 -advertise node1:9001 -peers node2:9001 /data/d1 /data/d2` | 宿主 `19000`→`9000`，`19001`→`9001` | `node1-data` |
-| `node2` | `-address :9000 -grpc-address :9001 -advertise node2:9001 -peers node1:9001 /data/d1 /data/d2` | 宿主 `19002`→`9000`，`19003`→`9001` | `node2-data` |
+| `node1` | `-address :9000 -grpc-address :9001 -advertise node1:9001 -peers node2:9001 /data/d1 /data/d2` | 宿主 `19000`→`9000`，`19001`→`9001` | `./.node1-data`（bind mount 到 `/data`） |
+| `node2` | `-address :9000 -grpc-address :9001 -advertise node2:9001 -peers node1:9001 /data/d1 /data/d2` | 宿主 `19002`→`9000`，`19003`→`9001` | `./.node2-data`（bind mount 到 `/data`） |
 | `verify` | 运行 `scripts/verify-cluster.sh`，`S3_ENDPOINT=http://node1:9000` | — | — |
 
 要点：

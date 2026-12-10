@@ -88,15 +88,22 @@ docker compose -f docker-compose-cluster.yml up -d --wait
 mc alias set g http://127.0.0.1:19000 minioadmin minioadmin
 mc mb g/demo && mc cp ./file.txt g/demo/
 
-docker compose -f docker-compose-cluster.yml down -v    # 连数据卷一起清掉
+# 宿主机直接看某个节点的分片文件（数据目录是 bind mount）
+ls -R ./.node1-data/d1/.data
+
+docker compose -f docker-compose-cluster.yml down        # 停容器，保留数据目录
+rm -rf ./.node*-data                                   # 连数据一起清掉
 ```
 
-| 节点 | S3 端口 | gRPC 端口 | 数据卷 |
+| 节点 | S3 端口 | gRPC 端口 | 数据目录（bind mount 到 `/data`） |
 | --- | --- | --- | --- |
-| node1 | 19000 | 19001 | `node1-data` |
-| node2 | 19002 | 19003 | `node2-data` |
-| node3 | 19004 | 19005 | `node3-data` |
-| node4 | 19006 | 19007 | `node4-data` |
+| node1 | 19000 | 19001 | `./.node1-data` |
+| node2 | 19002 | 19003 | `./.node2-data` |
+| node3 | 19004 | 19005 | `./.node3-data` |
+| node4 | 19006 | 19007 | `./.node4-data` |
+
+> 数据目录用 bind mount 而不是 Docker named volume，宿主机可直接查看分片文件；
+> 需要换位置时用 `GOS3_NODE1_DIR` 等环境变量覆盖。
 
 容错语义（`read quorum = 2`，`write quorum = 3`）：
 

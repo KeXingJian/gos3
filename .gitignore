@@ -4,6 +4,8 @@
 *.out
 .node1-data
 .node2-data
+.node3-data
+.node4-data
 .bench-data
 bench-results-local
 bench-results

@@ -28,12 +28,6 @@ type Config struct {
 	Engine string
 
 	// NoBloom 关闭 SSTable 的布隆过滤器（仅用于**消融实验**）。
-	//
-	// 默认 false：每个 SSTable 带一份布隆过滤器，负查询可跳过整个文件。
-	// 置 true 后 SSTable 不写布隆段，点查必须逐文件做块内二分，
-	// 用于在**同一套 LSM 引擎内部**测量布隆过滤器的净收益：
-	// 其余结构（WAL、块索引、compaction、查询规划）完全不变，
-	// 因此性能差异可归因到布隆过滤器这一个变量。
 	NoBloom bool
 
 	// Src 是底层 store（通常是 *catalog.Indexed 包装前的原始 store）。
@@ -114,16 +108,6 @@ type Engine struct {
 	syncDone  chan struct{}
 	syncEvery time.Duration
 
-	// ---- 异步 apply 通道 ----
-	//
-	// 写路径的分工是「**WAL 同步、索引异步**」：
-	//   - 同步部分：写 WAL 并等 fsync —— 保证「对象已落盘 ⟺ 变更已持久化」，
-	//     这是对象存储与索引一致性的**唯一保证**；
-	//   - 异步部分：把事件投递给 applier 构建内存索引 —— 纯内存操作，
-	//     不该挡在 PUT 的关键路径上（挡住会显著抬高写延迟，
-	//     而它对一致性毫无贡献，因为恢复时总是从 WAL 重放）。
-	//
-	// applier 是**单 goroutine**，因此 apply 严格按 seq 顺序进行，
 	// 索引状态与 WAL 顺序一致（恢复重放才能得到相同结果）。
 	applyQ    chan Event
 	applyStop chan struct{}
@@ -172,10 +156,6 @@ func NewEngine(cfg Config, rebuild RebuildFunc) (*Engine, error) {
 	return e, nil
 }
 
-// applyQueueSize 是异步 apply 队列的容量。
-// 队列满时**不丢事件**：写路径会阻塞等待（背压），而不是像原来的
-// 「非阻塞投递 + 丢事件 + 靠全量重建补齐」。丢事件会让一致性依赖于
-// 对账的及时性，而对账本身可能失败；背压只是让写慢一点。
 const applyQueueSize = 64 * 1024
 
 // applyLoop 是 applier 线程：串行消费事件，按 seq 顺序更新内存索引。
@@ -346,20 +326,17 @@ func (e *Engine) replayWAL(appliedSeq uint64) error {
 }
 
 // fullRebuild 以 sidecar 为唯一真相全量重建：新 gen 快照 + 清旧段 + 换新 WAL。
-//
 // 本方法**自行加锁**：它会整体替换索引后端、WAL 与 gen，
 // 期间必须与写路径（Append）互斥。调用方不要预先持锁。
 func (e *Engine) fullRebuild() error {
 	if e.rebuild == nil {
 		return errors.New("catalog: full rebuild required but no rebuild source")
 	}
-	// 关闭写路径：持闸门期间没有新的 Append 能分配 seq / 落 WAL / 入队，
-	// 排空后队列不再变化，才能安全地换索引 + 重编号 seq。
+	// 关闭入队，
 	e.writeGate.Lock()
 	defer e.writeGate.Unlock()
 
 	// 重建前排空 apply 队列：否则队列里残留的事件会在重建完成后
-	// 被 apply 到新索引上，把重建结果覆盖掉（新旧 gen 混在一起）。
 	e.drainApply()
 	e.mu.Lock()
 	defer e.mu.Unlock()

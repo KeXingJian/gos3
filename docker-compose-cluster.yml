@@ -1,26 +1,3 @@
-# gos3 4 节点分布式集群（Docker Compose）
-#
-# 拓扑：4 个节点 × 每节点 1 块盘 = 全局 4 块盘
-#   全局盘顺序（由 -advertise 地址字典序决定，所有节点推导一致）：
-#     slot 0 -> node1  slot 1 -> node2  slot 2 -> node3  slot 3 -> node4
-#
-# 纠删码布局：4 盘自动推导为 data=2 + parity=2（RS 2+2）
-#   - 读法定人数 read quorum  = 2
-#   - 写法定人数 write quorum = 3（data == parity 时额外 +1，避免只剩一半盘仍可写入）
-#
-# 容错语义：
-#   - 挂 1 个节点（丢 1 盘）：在线 3 盘 >= write quorum 3，仍可读写。
-#   - 挂 2 个节点（丢 2 盘）：在线 2 盘 >= read quorum 2，可读不可写。
-#   - 挂 3 个节点（丢 3 盘）：在线 1 盘 < read quorum 2，不可读（等剩余分片自愈回填）。
-#
-# 端口约定：S3 HTTP 9000，节点间 gRPC 9001（容器内），宿主机映射见下方 ports。
-#
-# 用法：
-#   docker compose -f docker-compose-cluster.yml up -d --wait
-#   mc alias set g http://127.0.0.1:19000 minioadmin minioadmin
-#   docker compose -f docker-compose-cluster.yml down -v     # 连数据卷一起清掉
-#
-# 注意：卷名带 project 前缀（默认目录名 "gos3"），多套集群同时跑请加 -p <name>。
 
 name: gos3-cluster
 
@@ -62,7 +39,7 @@ services:
       - "${GOS3_NODE1_PORT:-19000}:9000"
       - "${GOS3_NODE1_GRPC_PORT:-19001}:9001"
     volumes:
-      - node1-data:/data
+      - "${GOS3_NODE1_DIR:-./.node1-data}:/data"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/minio/health/ready"]
       interval: 5s
@@ -88,7 +65,7 @@ services:
       - "${GOS3_NODE2_PORT:-19002}:9000"
       - "${GOS3_NODE2_GRPC_PORT:-19003}:9001"
     volumes:
-      - node2-data:/data
+      - "${GOS3_NODE2_DIR:-./.node2-data}:/data"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/minio/health/ready"]
       interval: 5s
@@ -114,7 +91,7 @@ services:
       - "${GOS3_NODE3_PORT:-19004}:9000"
       - "${GOS3_NODE3_GRPC_PORT:-19005}:9001"
     volumes:
-      - node3-data:/data
+      - "${GOS3_NODE3_DIR:-./.node3-data}:/data"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/minio/health/ready"]
       interval: 5s
@@ -140,7 +117,7 @@ services:
       - "${GOS3_NODE4_PORT:-19006}:9000"
       - "${GOS3_NODE4_GRPC_PORT:-19007}:9001"
     volumes:
-      - node4-data:/data
+      - "${GOS3_NODE4_DIR:-./.node4-data}:/data"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/minio/health/ready"]
       interval: 5s
@@ -148,8 +125,3 @@ services:
       retries: 60
       start_period: 30s
 
-volumes:
-  node1-data:
-  node2-data:
-  node3-data:
-  node4-data:
