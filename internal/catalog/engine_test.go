@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -160,4 +161,74 @@ func TestEngineMissingRebuildSource(t *testing.T) {
 	if _, err := NewEngine(cfg, nil); err == nil {
 		t.Fatal("expected error when rebuild source is nil")
 	}
+}
+
+// TestRebuildPurgesOldGenFiles 验证换代后旧代 sst 文件被清掉。
+//
+// 旧代文件在旧 store 关闭（句柄释放）之后才删：文件被占用时删不掉
+// （Windows 上 os.Remove 必然失败），残留会污染下一代。
+func TestRebuildPurgesOldGenFiles(t *testing.T) {
+	dir := t.TempDir()
+	cfg := engineCfg(dir)
+	e, err := NewEngine(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if err := e.Append(Event{Op: OpPut, Doc: mkDoc("b", fmt.Sprintf("k%d", i), "v", 0)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 快照会把 memtable 刷成第 0 代的 sst 文件。
+	if err := e.Snapshot(); err != nil {
+		t.Fatal(err)
+	}
+	old := sstFiles(t, dir)
+	if len(old) == 0 {
+		t.Fatal("expected gen-0 sst files before rebuild")
+	}
+	e.Close()
+
+	// 带重建源重启：正常恢复（不重建），再主动触发一次换代。
+	e2, err := NewEngine(cfg, rebuildFrom([]Doc{mkDoc("rb", "x", "v1", 0)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e2.Close()
+	if err := e2.Rebuild(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range old {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("old gen file %s still present after rebuild (stat err=%v)", name, err)
+		}
+	}
+	newFiles := sstFiles(t, dir)
+	if len(newFiles) == 0 {
+		t.Fatal("expected new gen sst files after rebuild")
+	}
+	for _, name := range newFiles {
+		if !strings.HasPrefix(name, "sst-1-") {
+			t.Fatalf("unexpected file after rebuild: %s", name)
+		}
+	}
+	if st := e2.Status(); st.Gen != 1 || st.Docs != 1 {
+		t.Fatalf("after rebuild status = %+v, want gen=1 docs=1", st)
+	}
+}
+
+// sstFiles 列出目录里的 sst 文件名。
+func sstFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "sst-") && strings.HasSuffix(e.Name(), ".sst") {
+			out = append(out, e.Name())
+		}
+	}
+	return out
 }

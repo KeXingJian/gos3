@@ -43,7 +43,6 @@ var sstMagic = []byte{'S', 'S', 'T', '1'}
 // sst 记录标志。
 const (
 	// sstFlagTombstone 标记该记录是墓碑（删除标记）。
-	//
 	// LSM 必须用墓碑而不是物理删除：被删的键可能仍存在于更旧的 SSTable 里，
 	// 不写墓碑就会「复活」。墓碑在 compaction 时被淘汰。
 	sstFlagTombstone = 1 << 0
@@ -1162,24 +1161,48 @@ func (s *lsmStore) Recover(files []string) error {
 	return nil
 }
 
-// Reset 清空后端并切换到新代（删除所有 sstable）。
-func (s *lsmStore) Reset(gen uint64) error {
+// releaseFiles 关闭所有层的 sstable 句柄、删除对应文件并清空层结构。
+//
+// 用于「换代」：旧代文件必须先释放句柄才能删掉
+// （Windows 上文件被打开时 os.Remove 必然失败）。
+func (s *lsmStore) releaseFiles() {
 	for li := range s.levels {
 		for _, r := range s.levels[li] {
-			r.file.Close()
+			_ = r.file.Close()
 			_ = os.Remove(r.st.path)
 		}
 		s.levels[li] = nil
 	}
-	// 清理目录里残留的 sstable（可能来自失败的重建）。
+}
+
+// purgeOldFiles 删除目录里**非本代**的 sstable 文件。
+//
+// 只能在句柄全部释放后调用（换代收尾）：被占用的文件删不掉，
+// 残留的旧代文件会污染下一代。
+func (s *lsmStore) purgeOldFiles() {
 	entries, err := os.ReadDir(s.dir)
-	if err == nil {
-		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), "sst-") && strings.HasSuffix(e.Name(), ".sst") {
-				_ = os.Remove(filepath.Join(s.dir, e.Name()))
-			}
-		}
+	if err != nil {
+		return
 	}
+	prefix := fmt.Sprintf("sst-%d-", s.gen)
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "sst-") || !strings.HasSuffix(name, ".sst") {
+			continue
+		}
+		if strings.HasPrefix(name, prefix) {
+			continue // 本代文件保留
+		}
+		_ = os.Remove(filepath.Join(s.dir, name))
+	}
+}
+
+// Reset 清空后端内存态并切换到新代（gen）。
+//
+// 只清内存态与本 store 自己的文件；目录里其它代的残留由 purgeOldFiles
+// 在换代收尾（句柄释放后）统一清理。
+func (s *lsmStore) Reset(gen uint64) error {
+	s.releaseFiles()
 	s.gen = gen
 	s.mems = map[Keyspace]*omap{}
 	s.tombs = map[Keyspace]*omap{}

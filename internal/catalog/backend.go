@@ -111,12 +111,21 @@ type kvStore interface {
 	// files 是 MANIFEST 记录的清单（可能为空，表示后端无可恢复文件）。
 	// WAL 重放由 Engine 负责，之后调用 Flush 把重放结果刷回磁盘。
 	Recover(files []string) error
-	// Reset 清空后端并切换到新代（gen），用于全量重建。
+	// Reset 清空后端内存态并切换到新代（gen），用于全量重建。
 	Reset(gen uint64) error
 	// Close 关闭后端并释放资源。
 	Close() error
 	// Stats 返回后端状态摘要。
 	Stats() StoreStats
+}
+
+// genPurger 由需要在换代收尾时清理上一代磁盘文件的后端实现（当前仅 LSM）。
+//
+// 必须在旧后端关闭（文件句柄释放）之后调用：被打开的文件删不掉
+// （Windows 上 os.Remove 必然失败），残留的旧代文件会污染下一代。
+type genPurger interface {
+	// purgeOldFiles 删除本代之外的磁盘文件。
+	purgeOldFiles()
 }
 
 // StoreStats 是 kvStore 的状态摘要，供 /catalog/status 与实验指标使用。

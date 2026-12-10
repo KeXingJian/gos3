@@ -37,7 +37,7 @@ func (c *IndexConfig) allowTag(k string) bool {
 //
 // 非并发安全：apply 由单 applier 串行调用；查询由 Engine 的读锁保护。
 type memoryIndex struct {
-	store  kvStore
+	store   kvStore
 	primary ksHandle // PK：bucket+NUL+key+NUL+versionID
 	ct      ksHandle // bucket+NUL+contentType+NUL+key+NUL+versionID
 	timeIx  ksHandle // bucket+NUL+modTimeNano+NUL+key+NUL+versionID
@@ -106,10 +106,8 @@ func (ix *memoryIndex) apply(ev Event) {
 }
 
 // setLatest 更新某个版本文档的 IsLatest 标志。
-//
 // 磁盘型后端读回的是**解码副本**，直接改指针不会写回 memtable 也不会落盘，
 // 因此标志变更必须重新 upsert 才生效。
-//
 // 关键：主键与**所有二级索引**都要更新。
 // 二级索引存的是 Doc 指针，若只改主键索引，二级索引里仍是旧 Doc
 // （IsLatest 标志过期）—— 查询走二级索引时按过期标志过滤，
@@ -160,7 +158,6 @@ func (ix *memoryIndex) promoteLatest(bucket, key string) {
 
 // clearLatest 把该 key 下除 exceptVersionID 外所有版本的 IsLatest 清掉。
 // IsLatest 不参与任何二级索引键，因此只需重写主键条目。
-//
 // 注意：**必须先收集再改写**。setLatest 会 Upsert（可能触发 B+ 树的页分裂），
 // 而分裂会让正在使用的迭代器失效 —— 边迭代边改会漏条目。
 func (ix *memoryIndex) clearLatest(bucket, key, exceptVersionID string) {

@@ -49,7 +49,6 @@ func writeSnapshotAtomic(dir string, gen uint64, ix *memoryIndex) (docs int, max
 }
 
 // readSnapshot 读取快照文件，重建内存索引。返回索引与快照的 maxSeq。
-//
 // mk 提供后端工厂，使快照恢复与运行期使用**同一个存储引擎**（LSM 或 B+ 树），
 // 而不是把快照灌进另一种结构——否则恢复后的行为与运行期不一致，
 // 引擎级对照实验的等价性前提就被破坏了。

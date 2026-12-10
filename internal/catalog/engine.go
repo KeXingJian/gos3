@@ -104,6 +104,8 @@ type Engine struct {
 
 	// mu 保护 ix/gen/seq/wal：写路径（Append/Rebuild）拿写锁，查询/Status 拿读锁。
 	mu sync.RWMutex
+	// writeGate 是写路径闸门（二值信号量）：Append 全程持有，
+	writeGate sync.Mutex
 	// log 是引擎日志器（对账降级、索引异常等关键事件必须留痕）。
 	log *slog.Logger
 	// syncLoop 负责把「低写入速率下未达到 SyncEvery 的尾部记录」按 SyncTimeout
@@ -132,8 +134,6 @@ type Engine struct {
 	appliedSeq uint64
 }
 
-// NewEngine 创建或恢复引擎。rebuild 提供全量重建数据源（可能为 nil，
-// 此时若需重建会报错）。
 func NewEngine(cfg Config, rebuild RebuildFunc) (*Engine, error) {
 	if cfg.Dir == "" {
 		return nil, errors.New("catalog: dir required")
@@ -173,7 +173,6 @@ func NewEngine(cfg Config, rebuild RebuildFunc) (*Engine, error) {
 }
 
 // applyQueueSize 是异步 apply 队列的容量。
-//
 // 队列满时**不丢事件**：写路径会阻塞等待（背压），而不是像原来的
 // 「非阻塞投递 + 丢事件 + 靠全量重建补齐」。丢事件会让一致性依赖于
 // 对账的及时性，而对账本身可能失败；背压只是让写慢一点。
@@ -312,7 +311,6 @@ func (e *Engine) recover() error {
 }
 
 // initStore 创建后端并把逻辑索引层挂上去。
-//
 // 注意：这里**不**调用 Recover —— 后端恢复需要 MANIFEST 里的文件清单，
 // 由 recover() 在读到 manifest 后统一调用。
 func (e *Engine) initStore() error {
@@ -355,6 +353,11 @@ func (e *Engine) fullRebuild() error {
 	if e.rebuild == nil {
 		return errors.New("catalog: full rebuild required but no rebuild source")
 	}
+	// 关闭写路径：持闸门期间没有新的 Append 能分配 seq / 落 WAL / 入队，
+	// 排空后队列不再变化，才能安全地换索引 + 重编号 seq。
+	e.writeGate.Lock()
+	defer e.writeGate.Unlock()
+
 	// 重建前排空 apply 队列：否则队列里残留的事件会在重建完成后
 	// 被 apply 到新索引上，把重建结果覆盖掉（新旧 gen 混在一起）。
 	e.drainApply()
@@ -368,7 +371,10 @@ func (e *Engine) fullRebuild() error {
 	if err != nil {
 		return err
 	}
-	// 先清理磁盘上上一代的残留文件（后端刚建好，内存态本来就是空的）。
+	// 切到新代并清空新后端的内存态（后端刚建好，内存态本来就是空的）。
+	//
+	// 注意：盘上旧代的残留**不在这里**清理 —— 旧代文件此刻仍被旧 store 打开，
+	// 删不掉（Windows 上必然失败）；清理放在换代收尾（旧 store 关闭之后）。
 	if err := st.Reset(newGen); err != nil {
 		return err
 	}
@@ -430,6 +436,11 @@ func (e *Engine) fullRebuild() error {
 	if e.store != nil {
 		_ = e.store.Close()
 	}
+	// 旧代 sst 在旧 store 关闭（句柄释放）之后才能删干净：
+	// 文件被占用时 os.Remove 会失败（Windows 上必然失败），残留会污染下一代。
+	if p, ok := st.(genPurger); ok {
+		p.purgeOldFiles()
+	}
 	e.wal = wal
 	e.store = st
 	e.ix = ix
@@ -456,23 +467,12 @@ func (e *Engine) changeLogSeq() uint64 {
 	return cl.Seq()
 }
 
-// Append 分配 seq、**同步写 WAL 并等 fsync**、再异步投递索引构建。
-//
-// 这是写路径的核心语义，职责划分是：
-//
-//	对象落盘 sidecar  →  Append（同步落 WAL）  →  异步 apply 到索引
-//	                     ↑ 一致性的保证点           ↑ 只影响可见性
-//
-// 为什么「同步落 WAL」就够保证一致性：
-// WAL 是对象存储与索引之间的**耐久交接点**。PUT 返回时，该次变更已持久化
-// 在 WAL 里；索引可以晚一点建（甚至崩溃后重建），但**变更不会丢** ——
-// 重启时从 WAL 重放即可得到同样的索引状态。
-//
-// 反过来，如果 WAL 也是异步的，那么「对象已落盘但变更还没进 WAL」时崩溃，
-// 这次变更就彻底丢了（没有任何地方记着它），索引与对象永久分叉。
-//
-// 所以：WAL 必须同步，索引可以异步。
 func (e *Engine) Append(ev Event) error {
+	// 写路径闸门：覆盖「分配 seq → 落 WAL → 入队」整段，
+	// 使 fullRebuild 能原子地关闭写路径（见 writeGate 注释）。
+	e.writeGate.Lock()
+	defer e.writeGate.Unlock()
+
 	e.mu.Lock()
 	e.seq++
 	ev.Doc.Seq = e.seq
@@ -489,9 +489,7 @@ func (e *Engine) Append(ev Event) error {
 	return nil
 }
 
-// AppendSync 是 Append 的同步索引版本：等索引真正建好才返回。
-//
-// 仅供测试与需要「读己之写」严格可见性的场景使用；线上写路径用 Append。
+// 仅供测试与需要
 func (e *Engine) AppendSync(ev Event) error {
 	if err := e.Append(ev); err != nil {
 		return err
@@ -604,12 +602,10 @@ func (e *Engine) Close() error {
 }
 
 // Rebuild 以 sidecar 为唯一真相重建全量索引（管理端 reindex 使用）。
-//
-// 重建前必须**排空 apply 队列**：否则队列里残留的事件会在重建完成后
+// 重建前必须**关闭写路径并排空 apply 队列**：否则队列里残留的事件会在重建完成后
 // 被 apply 到新索引上，把重建结果覆盖掉（新旧 gen 混在一起）。
 func (e *Engine) Rebuild() error {
-	e.drainApply()
-	// fullRebuild 内部自行加锁（它替换整个索引后端）。
+	// fullRebuild 内部自行关闸门 + 加锁（它替换整个索引后端）。
 	return e.fullRebuild()
 }
 

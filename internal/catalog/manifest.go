@@ -35,7 +35,6 @@ type manifest struct {
 	// LSM：SSTable 文件列表；B+ 树：页文件名。
 	Files []string `json:"files,omitempty"`
 	// Reconcile 是增量对账状态：已对账到的变更日志 seq 与上次全量校验时间。
-	//
 	// 持久化后，重启不会重复扫描已处理过的增量。
 	Reconcile *reconcileState `json:"reconcile,omitempty"`
 }
