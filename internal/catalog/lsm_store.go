@@ -1161,20 +1161,6 @@ func (s *lsmStore) Recover(files []string) error {
 	return nil
 }
 
-// releaseFiles 关闭所有层的 sstable 句柄、删除对应文件并清空层结构。
-//
-// 用于「换代」：旧代文件必须先释放句柄才能删掉
-// （Windows 上文件被打开时 os.Remove 必然失败）。
-func (s *lsmStore) releaseFiles() {
-	for li := range s.levels {
-		for _, r := range s.levels[li] {
-			_ = r.file.Close()
-			_ = os.Remove(r.st.path)
-		}
-		s.levels[li] = nil
-	}
-}
-
 // purgeOldFiles 删除目录里**非本代**的 sstable 文件。
 //
 // 只能在句柄全部释放后调用（换代收尾）：被占用的文件删不掉，
@@ -1197,12 +1183,8 @@ func (s *lsmStore) purgeOldFiles() {
 	}
 }
 
-// Reset 清空后端内存态并切换到新代（gen）。
-//
-// 只清内存态与本 store 自己的文件；目录里其它代的残留由 purgeOldFiles
-// 在换代收尾（句柄释放后）统一清理。
+// Reset 把后端切到新一代（gen）并清空内存态。
 func (s *lsmStore) Reset(gen uint64) error {
-	s.releaseFiles()
 	s.gen = gen
 	s.mems = map[Keyspace]*omap{}
 	s.tombs = map[Keyspace]*omap{}

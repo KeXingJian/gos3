@@ -371,10 +371,7 @@ func (e *Engine) fullRebuild() error {
 	if err != nil {
 		return err
 	}
-	// 切到新代并清空新后端的内存态（后端刚建好，内存态本来就是空的）。
-	//
-	// 注意：盘上旧代的残留**不在这里**清理 —— 旧代文件此刻仍被旧 store 打开，
-	// 删不掉（Windows 上必然失败）；清理放在换代收尾（旧 store 关闭之后）。
+
 	if err := st.Reset(newGen); err != nil {
 		return err
 	}

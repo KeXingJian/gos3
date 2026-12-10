@@ -111,7 +111,7 @@ type kvStore interface {
 	// files 是 MANIFEST 记录的清单（可能为空，表示后端无可恢复文件）。
 	// WAL 重放由 Engine 负责，之后调用 Flush 把重放结果刷回磁盘。
 	Recover(files []string) error
-	// Reset 清空后端内存态并切换到新代（gen），用于全量重建。
+	// Reset 把后端切到新一代（gen）并清空内存态，用于全量重建。
 	Reset(gen uint64) error
 	// Close 关闭后端并释放资源。
 	Close() error
