@@ -371,7 +371,10 @@ func openSSTable(path string, level int) (*sstReader, error) {
 	if len(blocks) > 0 {
 		st.minKey = append([]byte(nil), blocks[0].firstKey...)
 	}
-	st.maxKey = lastKeyOfRecords(records[:bloomOff])
+	// maxKey 必须**拷贝**出来：lastKeyOfRecords 返回的是文件数据的切片别名，
+	// 直接挂上去会让整个文件（可能几十 MB）常驻内存 —— 恢复时打开 N 个文件，
+	// 内存就会等于整个索引的体积，而不是「块索引 + 布隆过滤器」那么点。
+	st.maxKey = append([]byte(nil), lastKeyOfRecords(records[:bloomOff])...)
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -1183,8 +1186,14 @@ func (s *lsmStore) purgeOldFiles() {
 	}
 }
 
-// Reset 把后端切到新一代（gen）并清空内存态。
+// Reset 清空后端内存态并切换到新代（gen）。
 func (s *lsmStore) Reset(gen uint64) error {
+	for li := range s.levels {
+		for _, r := range s.levels[li] {
+			_ = r.file.Close()
+		}
+		s.levels[li] = nil
+	}
 	s.gen = gen
 	s.mems = map[Keyspace]*omap{}
 	s.tombs = map[Keyspace]*omap{}

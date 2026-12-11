@@ -218,7 +218,7 @@ func (e *Engine) syncLoop() {
 	}
 }
 
-// recover 启动恢复：manifest -> 快照 -> WAL 重放。任何不一致走全量重建。
+// recover 启动恢复：manifest -> 后端持久化结构 -> WAL 尾巴重放。任何不一致走全量重建。
 func (e *Engine) recover() error {
 	m, err := readManifest(e.dir)
 	if err != nil {
@@ -245,7 +245,7 @@ func (e *Engine) recover() error {
 		return nil
 	}
 
-	// 有 manifest：正常恢复（快照 + WAL 重放）
+	// 有 manifest：正常恢复（后端持久化结构 + WAL 尾巴）
 	e.gen = m.Gen
 	if m.Reconcile != nil {
 		e.reconState = *m.Reconcile
@@ -261,27 +261,41 @@ func (e *Engine) recover() error {
 		return e.fullRebuild()
 	}
 
-	var appliedSeq uint64
+	if err := e.initStoreGen(m.Gen); err != nil {
+		return e.fullRebuild()
+	}
+
+	e.files = m.Files
+
+	appliedSeq := uint64(0)
+	snapPath := ""
 	if m.SnapshotFile != "" {
-		ix, snapMaxSeq, err := readSnapshot(filepath.Join(e.dir, m.SnapshotFile), e.cfg.Index, e.storeFactory())
-		if err != nil {
+		snapPath = filepath.Join(e.dir, m.SnapshotFile)
+		if _, seq, err := snapFooterOf(snapPath); err == nil {
+			appliedSeq = seq
+		}
+	}
+
+	//是否存在文件破坏性修改
+	needSnapshot := m.SnapshotDocs > 0 && len(m.Files) == 0
+	if !needSnapshot {
+		if err := e.store.Recover(m.Files); err != nil {
+			needSnapshot = true
+		}
+	}
+	if needSnapshot {
+		if snapPath == "" {
 			return e.fullRebuild()
 		}
-		e.ix = ix
-		appliedSeq = snapMaxSeq
-	} else {
-		if err := e.initStore(); err != nil {
-			return err
+		// 先把后端恢复到干净状态（丢掉已加载的层/页），再灌快照，
+		// 否则索引会同时看到坏文件里的残留与快照物化出来的内容。
+		if err := e.store.Reset(e.gen); err != nil {
+			return e.fullRebuild()
 		}
-	}
-	// 后端静态结构恢复（LSM 加载 SSTable 集合；B+ 树加载页文件与 checkpoint）。
-	if e.store == nil {
-		if err := e.initStore(); err != nil {
-			return err
+		// 用快照修复
+		if _, _, err := readSnapshotInto(snapPath, e.ix); err != nil {
+			return e.fullRebuild()
 		}
-	}
-	if err := e.store.Recover(m.Files); err != nil {
-		return e.fullRebuild()
 	}
 	if err := e.replayWAL(appliedSeq); err != nil {
 		return e.fullRebuild()
@@ -294,18 +308,23 @@ func (e *Engine) recover() error {
 // 注意：这里**不**调用 Recover —— 后端恢复需要 MANIFEST 里的文件清单，
 // 由 recover() 在读到 manifest 后统一调用。
 func (e *Engine) initStore() error {
-	st, err := newStore(e.cfg)
+	return e.initStoreGen(e.cfg.Gen)
+}
+
+// initStoreGen 以指定代创建后端（恢复时用 MANIFEST 的 gen）。
+//
+// 后端必须用 manifest 里的代创建：后端写出的文件名带 gen，
+// 用配置里的旧代会写出与上一代同名的文件。
+func (e *Engine) initStoreGen(gen uint64) error {
+	cfg := e.cfg
+	cfg.Gen = gen
+	st, err := newStore(cfg)
 	if err != nil {
 		return err
 	}
 	e.store = st
 	e.ix = newMemoryIndex(st, e.cfg.Index)
 	return nil
-}
-
-// storeFactory 返回后端工厂（供快照恢复时构建同样的后端）。
-func (e *Engine) storeFactory() func() (kvStore, error) {
-	return func() (kvStore, error) { return newStore(e.cfg) }
 }
 
 // replayWAL 以 appliedSeq 为起点重放 WAL，检测断号；seq <= appliedSeq 的记录跳过。

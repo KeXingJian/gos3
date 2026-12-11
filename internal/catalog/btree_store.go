@@ -316,10 +316,10 @@ func decodeBtreePage(buf []byte, num uint32) (*btreePage, error) {
 
 // btreeStore 是 B+ 树后端实现。
 type btreeStore struct {
-	dir         string
-	cfg         Config
-	gen         uint64
-	pager       *btreePager
+	dir   string
+	cfg   Config
+	gen   uint64
+	pager *btreePager
 	// pdir 是页目录：每项记录一页的首键与页号，按首键升序。
 	// 目录常驻内存（真实数据库的「索引页」角色）。
 	pdir     []btreeDirEntry
@@ -768,10 +768,19 @@ func (s *btreeStore) Flush() ([]string, error) {
 }
 
 // Recover 从磁盘恢复：读 checkpoint 里的页目录。
+//
+// checkpoint 缺失时报错（而不是当作"没有数据"）：MANIFEST 列出了 checkpoint
+// 却读不到，说明后端结构不完整 —— 此时必须让上层回退到快照兜底，
+// 否则会拿着一个空索引继续跑（静默丢数据）。
 func (s *btreeStore) Recover(files []string) error {
 	data, err := os.ReadFile(filepath.Join(s.dir, "btree.checkpoint"))
 	if err != nil {
 		if os.IsNotExist(err) {
+			for _, f := range files {
+				if f == "btree.checkpoint" {
+					return fmt.Errorf("catalog: checkpoint listed in manifest but missing on disk")
+				}
+			}
 			return nil
 		}
 		return err

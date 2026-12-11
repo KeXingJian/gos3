@@ -37,7 +37,8 @@ func TestSnapshotRoundtrip(t *testing.T) {
 		t.Fatalf("maxSeq=%d, want 3", maxSeq)
 	}
 
-	got, gotMaxSeq, err := readSnapshot(snapshotPath(dir, 42), testIndexCfg(), memStoreFactory)
+	got := newTestIndex(testIndexCfg())
+	_, gotMaxSeq, err := readSnapshotInto(snapshotPath(dir, 42), got)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +91,7 @@ func TestSnapshotCorrupt(t *testing.T) {
 	data, _ := os.ReadFile(path)
 	data[0] ^= 0xFF
 	os.WriteFile(path, data, 0o644)
-	if _, _, err := readSnapshot(path, testIndexCfg(), memStoreFactory); err == nil {
+	if _, _, err := readSnapshotInto(path, newTestIndex(testIndexCfg())); err == nil {
 		t.Fatal("expected error on corrupt snapshot")
 	}
 }

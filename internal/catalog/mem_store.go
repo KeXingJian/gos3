@@ -88,6 +88,3 @@ func (s *memStore) memSortedKeys(k Keyspace) []string {
 
 // bytesPrefix 判断 b 是否以 prefix 开头。
 func bytesPrefix(b, prefix []byte) bool { return bytes.HasPrefix(b, prefix) }
-
-// memStoreFactory 是纯内存后端的工厂（单测用）。
-func memStoreFactory() (kvStore, error) { return newMemStore(), nil }

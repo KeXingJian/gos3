@@ -1,6 +1,8 @@
 package catalog
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,38 +50,61 @@ func writeSnapshotAtomic(dir string, gen uint64, ix *memoryIndex) (docs int, max
 	return docs, maxSeq, nil
 }
 
-// readSnapshot 读取快照文件，重建内存索引。返回索引与快照的 maxSeq。
-// mk 提供后端工厂，使快照恢复与运行期使用**同一个存储引擎**（LSM 或 B+ 树），
-// 而不是把快照灌进另一种结构——否则恢复后的行为与运行期不一致，
-// 引擎级对照实验的等价性前提就被破坏了。
-func readSnapshot(path string, cfg IndexConfig, mk func() (kvStore, error)) (*memoryIndex, uint64, error) {
+// snapFooterOf 只读快照尾部（最后 20 字节），返回文档数与 maxSeq。
+//
+// 常规恢复**不需要**快照内容：后端自己加载持久化结构（成本与文件数相关），
+// WAL 只重放 maxSeq 之后的尾巴。快照内容只在「后端结构不可用」时用来物化索引。
+//
+// 只读尾部还有一个好处：不必把整个快照（可能几百 MB）读进内存。
+func snapFooterOf(path string) (docs, maxSeq uint64, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, 0, err
+	}
+	if info.Size() < snapFooterLen {
+		return 0, 0, errors.New("codec: snapshot shorter than footer")
+	}
+	var footer [snapFooterLen]byte
+	if _, err := f.ReadAt(footer[:], info.Size()-snapFooterLen); err != nil {
+		return 0, 0, err
+	}
+	docs = binary.LittleEndian.Uint64(footer[0:8])
+	maxSeq = binary.LittleEndian.Uint64(footer[8:16])
+	return docs, maxSeq, nil
+}
+
+// readSnapshotInto 读快照并把 Doc 灌进**给定**索引（不新建后端）。
+//
+// 只在「后端持久化结构不可用」时使用：把快照物化回同一个 store，
+// 索引层与后端依旧是同一个实例。
+func readSnapshotInto(path string, ix *memoryIndex) (docs, maxSeq uint64, err error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, 0, err
+		return 0, 0, err
 	}
 	records, docs, maxSeq, err := verifySnapFooter(data)
 	if err != nil {
-		return nil, 0, err
+		return 0, 0, err
 	}
-	store, err := mk()
-	if err != nil {
-		return nil, 0, err
-	}
-	ix := newMemoryIndex(store, cfg)
 	var count uint64
 	rest := records
 	for len(rest) > 0 {
 		_, doc, r, err := decodeSnapRecord(rest)
 		if err != nil {
-			return nil, 0, err
+			return 0, 0, err
 		}
 		ix.load(doc)
 		count++
 		rest = r
 	}
 	if count != docs {
-		return nil, 0, fmt.Errorf("snapshot: footer docs=%d but read %d records", docs, count)
+		return 0, 0, fmt.Errorf("snapshot: footer docs=%d but read %d records", docs, count)
 	}
 	ix.appliedSeq = maxSeq
-	return ix, maxSeq, nil
+	return docs, maxSeq, nil
 }
