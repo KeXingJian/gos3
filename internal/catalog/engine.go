@@ -301,6 +301,10 @@ func (e *Engine) recover() error {
 		return e.fullRebuild()
 	}
 	e.seq = e.ix.appliedSeq
+
+	if err := pruneSnapshots(e.dir, m.SnapshotFile); err != nil {
+		e.log.Warn("catalog: prune orphan snapshots", "err", err)
+	}
 	return nil
 }
 
@@ -420,6 +424,11 @@ func (e *Engine) fullRebuild() error {
 		Reconcile:      &reconState,
 	}); err != nil {
 		return err
+	}
+	// MANIFEST 已切到新代：旧快照不再被任何路径引用，可以回收。
+	// 必须在新 MANIFEST 原子切换之后删，否则崩溃窗口里旧 MANIFEST 会指向已删文件。
+	if err := pruneSnapshots(e.dir, fmt.Sprintf("snap-%d.sst", newGen)); err != nil {
+		e.log.Warn("catalog: prune old snapshots", "gen", newGen, "err", err)
 	}
 
 	wal, err := NewWal(e.dir, newGen, e.cfg.Wal)

@@ -232,3 +232,77 @@ func sstFiles(t *testing.T, dir string) []string {
 	}
 	return out
 }
+
+// TestRebuildPrunesOldSnapshots 验证换代后只保留新 MANIFEST 指向的快照。
+func TestRebuildPrunesOldSnapshots(t *testing.T) {
+	dir := t.TempDir()
+	cfg := engineCfg(dir)
+	e, err := NewEngine(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Append(Event{Op: OpPut, Doc: mkDoc("b", "k", "v", 0)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Snapshot(); err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	if _, err := os.Stat(snapshotPath(dir, 0)); err != nil {
+		t.Fatalf("expected gen-0 snapshot: %v", err)
+	}
+
+	e2, err := NewEngine(cfg, rebuildFrom([]Doc{mkDoc("rb", "x", "v1", 0)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e2.Close()
+	if err := e2.Rebuild(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(snapshotPath(dir, 0)); !os.IsNotExist(err) {
+		t.Fatalf("old snapshot should be pruned after rebuild (stat err=%v)", err)
+	}
+	if _, err := os.Stat(snapshotPath(dir, 1)); err != nil {
+		t.Fatalf("new snapshot missing: %v", err)
+	}
+}
+
+// TestRecoverPrunesOrphanSnapshots 验证启动时清掉不在 MANIFEST 上的快照与 .tmp 残留。
+func TestRecoverPrunesOrphanSnapshots(t *testing.T) {
+	dir := t.TempDir()
+	cfg := engineCfg(dir)
+	e, err := NewEngine(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Append(Event{Op: OpPut, Doc: mkDoc("b", "k", "v", 0)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Snapshot(); err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	for _, name := range []string{"snap-7.sst", "snap-0.sst.tmp"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("junk"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	e2, err := NewEngine(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e2.Close()
+	if _, err := os.Stat(snapshotPath(dir, 0)); err != nil {
+		t.Fatalf("referenced snapshot should be kept: %v", err)
+	}
+	for _, name := range []string{"snap-7.sst", "snap-0.sst.tmp"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s should be pruned on recover (stat err=%v)", name, err)
+		}
+	}
+	if st := e2.Status(); st.Docs != 1 {
+		t.Fatalf("recovered docs = %d, want 1", st.Docs)
+	}
+}
