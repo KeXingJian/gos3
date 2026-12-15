@@ -28,9 +28,29 @@ func mkDoc(bucket, key, versionID string, seq uint64) Doc {
 	}
 }
 
+// testStore 是仅供单测使用的内存 kvStore，每个键空间直接挂一个跳表 omap。
+type testStore struct {
+	spaces map[Keyspace]*omap
+}
+
+func newTestStore() *testStore {
+	s := &testStore{spaces: map[Keyspace]*omap{}}
+	for k := Keyspace(0); k < numKeyspaces; k++ {
+		s.spaces[k] = newOmap()
+	}
+	return s
+}
+
+func (s *testStore) ks(k Keyspace) ksHandle       { return s.spaces[k] }
+func (s *testStore) Flush() ([]string, error)     { return nil, nil }
+func (s *testStore) Recover(files []string) error { return nil }
+func (s *testStore) Reset(gen uint64) error       { return nil }
+func (s *testStore) Close() error                 { return nil }
+func (s *testStore) Stats() StoreStats            { return StoreStats{Levels: 1} }
+
 // newTestIndex 在内存后端上构建逻辑索引层（单元测试用）。
 func newTestIndex(cfg IndexConfig) *memoryIndex {
-	return newMemoryIndex(newMemStore(), cfg)
+	return newMemoryIndex(newTestStore(), cfg)
 }
 
 func TestApplyPutPopulatesIndexes(t *testing.T) {
@@ -103,7 +123,7 @@ func TestApplyDelete(t *testing.T) {
 	ix.apply(Event{Op: OpPut, Doc: d})
 	ix.apply(Event{Op: OpDel, Doc: mkDoc("b", "k", "v1", 2)})
 
-	for name, m := range map[string]orderedMap{"primary": ix.primary, "ct": ix.ct, "time": ix.timeIx, "size": ix.sizeIx, "tag": ix.tagIx, "meta": ix.metaIx} {
+	for name, m := range map[string]ksHandle{"primary": ix.primary, "ct": ix.ct, "time": ix.timeIx, "size": ix.sizeIx, "tag": ix.tagIx, "meta": ix.metaIx} {
 		if m.Len() != 0 {
 			t.Fatalf("%s index len = %d after delete, want 0", name, m.Len())
 		}

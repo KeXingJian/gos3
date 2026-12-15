@@ -74,11 +74,6 @@ func NewIndexed(st store.Store, eng *Engine, queueSize int, log *slog.Logger) *I
 }
 
 // reconcileLoop 周期性做**增量**对账：只把 sidecar 里「比索引新的」对象补进索引，
-// 不再全量重建。代价从 O(全量对象数) 降到 O(变更数)。
-//
-// 全量重建只在「索引结构损坏 / 后端类型切换 / 变更日志游标断裂 / 人工 reindex」
-// 时发生，那是有明确触发原因的恢复动作，不是周期性例行动作。
-// 千万级对象下周期性全量重建会造成周期卡顿，故这里只做增量对账。
 func (s *Indexed) reconcileLoop() {
 	defer close(s.reconcileDone)
 	ticker := time.NewTicker(s.reconcileInterval)
