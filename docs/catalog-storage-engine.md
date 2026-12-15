@@ -280,7 +280,9 @@ crc    : u32（对快照文件全部前置字节）
 
 ### 5.4 段与快照生命周期
 
-- WAL 段追加写，组提交：每 K=256 条或 T=20ms 做一次 fsync（见第 6 节）。
+- WAL 段追加写、按需组提交：每个写请求返回前都要等自己的记录 fsync；
+  并发到达的请求由 leader 合并，一次 fsync 覆盖同一轮已在缓冲里的记录。
+  T=20ms 的定时器只兜底「没有 waiter 的尾部记录」（如扫描对账的 `wal.Append`）。
 - 段封口（seal）条件：size >= 64MiB 或 docs >= 100000。封口 = flush + fsync，写入 MANIFEST。
 - 快照触发：封口段累计 docs >= 1000000 或 WAL 总 size >= 256MiB，或距上次快照 >= 5m。
 - 快照后：删掉 maxSeq <= snapshot.maxSeq 的 WAL 段，更新 MANIFEST。

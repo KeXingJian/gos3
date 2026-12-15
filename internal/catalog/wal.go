@@ -83,7 +83,7 @@ type Wal struct {
 	syncedSeq uint64    // 已 fsync 覆盖的最大 seq（<= 它的记录都已落盘）
 	syncing   bool      // 是否有 leader 正在 fsync
 	syncErr   error     // 上次 fsync 的错误（粘性：后续等待者直接收到）
-	inflight  int       // 正在 WaitDurable 的调用数
+	syncs     uint64    // 累计成功的 fsync 次数（用于观察组提交效果）
 	sealing   bool      // 正在封口，阻止新的持久化请求
 	closed    bool      // 已关闭
 
@@ -168,12 +168,6 @@ func (w *Wal) CurNum() int {
 }
 
 // Append 追加一条记录到当前段缓冲，**不保证落盘**。
-//
-// 落盘由调用方显式调用 WaitDurable（或 Sync）完成。这样拆分的原因是：
-// 写路径需要「先把记录交给 WAL，再异步构建索引」，
-// 落盘这件事应该由写路径在恰当的时机统一控制，而不是隐式藏在 Append 里。
-//
-// 调用方必须保证 seq 单调递增，否则恢复时的连续性检查会判定为损坏。
 func (w *Wal) Append(seq uint64, ev Event) error {
 	w.mu.Lock()
 	if w.f == nil || w.closed {
@@ -239,8 +233,6 @@ func (w *Wal) WaitDurable(seq uint64) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.inflight++
-	defer func() { w.inflight-- }()
 
 	for w.syncedSeq < seq {
 		if w.syncErr != nil {
@@ -249,11 +241,9 @@ func (w *Wal) WaitDurable(seq uint64) error {
 		if w.closed {
 			return errWalClosed
 		}
-		if w.sealing {
-			return errWalSealing
-		}
-		if w.syncing {
-			// 有 leader 正在 fsync：等它完成（它可能已顺带覆盖了我们的 seq）。
+		if w.sealing || w.syncing {
+			// 封口正在刷盘，或另一个 leader 正在 fsync：等这一轮完成。
+			// 不能在这里自旋等锁 —— seal 同样需要 w.mu 才能推进。
 			w.cond.Wait()
 			continue
 		}
@@ -275,6 +265,7 @@ func (w *Wal) WaitDurable(seq uint64) error {
 		if err != nil {
 			w.syncErr = err
 		} else {
+			w.syncs++
 			w.syncedSeq = target
 			w.lastSync = time.Now()
 			w.pending = 0
@@ -302,7 +293,9 @@ func (w *Wal) Sync() error {
 func (w *Wal) SyncIfPending() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.pending == 0 {
+	// leader 正在 sync 时无需重复 fsync：它完成后会把 pending 归零；
+	// 封口同样会刷盘。这里直接跳过，避免和 leader 并发操作同一文件。
+	if w.pending == 0 || w.syncing || w.sealing {
 		return nil
 	}
 	return w.syncLocked()
@@ -313,16 +306,28 @@ func (w *Wal) syncLocked() error {
 	if w.w == nil || w.closed {
 		return errWalClosed
 	}
+	// 已有 leader 在 fsync：等它完成，避免两个 goroutine 同时 sync 同一文件。
+	for w.syncing {
+		w.cond.Wait()
+	}
 	if err := w.w.Flush(); err != nil {
 		return err
 	}
 	if err := w.f.Sync(); err != nil {
 		return err
 	}
+	w.syncs++
 	w.syncedSeq = w.lastSeq
 	w.pending = 0
 	w.lastSync = time.Now()
 	return nil
+}
+
+// SyncCount 返回累计成功的 fsync 次数（用于观测组提交效果）。
+func (w *Wal) SyncCount() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.syncs
 }
 
 // finishSegmentLocked 同步并关闭当前段，记入 sealed。调用方必须持有 w.mu。
@@ -330,8 +335,9 @@ func (w *Wal) finishSegmentLocked() error {
 	if w.f == nil {
 		return nil
 	}
-	// 等在途的持久化请求结束，避免关闭文件时还有 goroutine 在 fsync 它。
-	for w.inflight > 0 || w.syncing {
+	// 等正在进行的一次 fsync 结束，避免关闭文件时还有 goroutine 在用它。
+	// 非 leader 的等待者只挂在 cond 上，并不持有文件，无需在这里等待。
+	for w.syncing {
 		w.cond.Wait()
 	}
 	if err := w.syncLocked(); err != nil {
@@ -356,7 +362,10 @@ func (w *Wal) sealLocked() error {
 		return errWalClosed
 	}
 	w.sealing = true
-	defer func() { w.sealing = false }()
+	defer func() {
+		w.sealing = false
+		w.cond.Broadcast() // 唤醒等待封口完成的 WaitDurable
+	}()
 
 	if err := w.finishSegmentLocked(); err != nil {
 		return err
@@ -371,9 +380,6 @@ func (w *Wal) seal() error {
 	return w.sealLocked()
 }
 
-// Seal 封口当前段并打开新段（导出给引擎在快照前调用，使当前记录进入 sealed 可被截断）。
-func (w *Wal) Seal() error { return w.seal() }
-
 // Close 封口当前段并关闭（不打开新段）。
 func (w *Wal) Close() error {
 	w.mu.Lock()
@@ -382,7 +388,10 @@ func (w *Wal) Close() error {
 		return nil
 	}
 	w.sealing = true
-	defer func() { w.sealing = false }()
+	defer func() {
+		w.sealing = false
+		w.cond.Broadcast()
+	}()
 	if err := w.finishSegmentLocked(); err != nil {
 		return err
 	}

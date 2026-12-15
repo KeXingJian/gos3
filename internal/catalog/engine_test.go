@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -195,7 +196,7 @@ func TestRebuildPurgesOldGenFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e2.Close()
-	if err := e2.Rebuild(); err != nil {
+	if err := e2.fullRebuild(); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range old {
@@ -231,4 +232,181 @@ func sstFiles(t *testing.T, dir string) []string {
 		}
 	}
 	return out
+}
+
+// TestRebuildPrunesOldSnapshots 验证换代后只保留新 MANIFEST 指向的快照。
+func TestRebuildPrunesOldSnapshots(t *testing.T) {
+	dir := t.TempDir()
+	cfg := engineCfg(dir)
+	e, err := NewEngine(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Append(Event{Op: OpPut, Doc: mkDoc("b", "k", "v", 0)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Snapshot(); err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	if _, err := os.Stat(snapshotPath(dir, 0)); err != nil {
+		t.Fatalf("expected gen-0 snapshot: %v", err)
+	}
+
+	e2, err := NewEngine(cfg, rebuildFrom([]Doc{mkDoc("rb", "x", "v1", 0)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e2.Close()
+	if err := e2.fullRebuild(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(snapshotPath(dir, 0)); !os.IsNotExist(err) {
+		t.Fatalf("old snapshot should be pruned after rebuild (stat err=%v)", err)
+	}
+	if _, err := os.Stat(snapshotPath(dir, 1)); err != nil {
+		t.Fatalf("new snapshot missing: %v", err)
+	}
+}
+
+// TestRecoverPrunesOrphanSnapshots 验证启动时清掉不在 MANIFEST 上的快照与 .tmp 残留。
+func TestRecoverPrunesOrphanSnapshots(t *testing.T) {
+	dir := t.TempDir()
+	cfg := engineCfg(dir)
+	e, err := NewEngine(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Append(Event{Op: OpPut, Doc: mkDoc("b", "k", "v", 0)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Snapshot(); err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	for _, name := range []string{"snap-7.sst", "snap-0.sst.tmp"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("junk"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	e2, err := NewEngine(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e2.Close()
+	if _, err := os.Stat(snapshotPath(dir, 0)); err != nil {
+		t.Fatalf("referenced snapshot should be kept: %v", err)
+	}
+	for _, name := range []string{"snap-7.sst", "snap-0.sst.tmp"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s should be pruned on recover (stat err=%v)", name, err)
+		}
+	}
+	if st := e2.Status(); st.Docs != 1 {
+		t.Fatalf("recovered docs = %d, want 1", st.Docs)
+	}
+}
+
+// TestAppendConcurrentDurable 验证并发写仍满足「返回即持久化」且没有 seq 空洞。
+func TestAppendConcurrentDurable(t *testing.T) {
+	dir := t.TempDir()
+	cfg := engineCfg(dir)
+	e, err := NewEngine(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const writers, per = 16, 64
+	total := writers * per
+	var wg sync.WaitGroup
+	errCh := make(chan error, total)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < per; i++ {
+				d := mkDoc("b", fmt.Sprintf("w%02d-k%03d", w, i), "v", 0)
+				if err := e.Append(Event{Op: OpPut, Doc: d}); err != nil {
+					errCh <- err
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	e.drainApply()
+	if st := e.Status(); st.Docs != total || st.AppliedSeq != uint64(total) {
+		t.Fatalf("status = %+v, want docs=%d seq=%d", st, total, total)
+	}
+	t.Logf("writes=%d fsyncs=%d", total, e.wal.SyncCount())
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 重开：WAL 重放会检查 seq 连续性，同时确认没有记录丢失。
+	e2, err := NewEngine(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e2.Close()
+	if st := e2.Status(); st.Docs != total {
+		t.Fatalf("recovered docs = %d, want %d", st.Docs, total)
+	}
+}
+
+// TestAppendConcurrentWithSnapshot 验证写入与快照轮转并发时，Seal 能正确唤醒
+// 正在等 fsync 的写请求，且截断 WAL 不会丢掉未进快照的记录。
+func TestAppendConcurrentWithSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	cfg := engineCfg(dir)
+	e, err := NewEngine(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const writers, per = 8, 64
+	total := writers * per
+	var wg sync.WaitGroup
+	errCh := make(chan error, total)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < per; i++ {
+				d := mkDoc("b", fmt.Sprintf("s%02d-k%03d", w, i), "v", 0)
+				if err := e.Append(Event{Op: OpPut, Doc: d}); err != nil {
+					errCh <- err
+				}
+			}
+		}(w)
+	}
+	snapErr := make(chan error, 1)
+	go func() { snapErr <- e.Snapshot() }()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if err := <-snapErr; err != nil {
+		t.Fatal(err)
+	}
+	e.drainApply()
+	if st := e.Status(); st.Docs != total {
+		t.Fatalf("status = %+v, want docs=%d", st, total)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	e2, err := NewEngine(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e2.Close()
+	if st := e2.Status(); st.Docs != total {
+		t.Fatalf("recovered docs = %d, want %d", st.Docs, total)
+	}
 }

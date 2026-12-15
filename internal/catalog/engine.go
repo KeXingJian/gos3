@@ -98,12 +98,18 @@ type Engine struct {
 
 	// mu 保护 ix/gen/seq/wal：写路径（Append/Rebuild）拿写锁，查询/Status 拿读锁。
 	mu sync.RWMutex
-	// writeGate 是写路径闸门（二值信号量）：Append 全程持有，
+	// writeGate 是写路径闸门（二值信号量）：Append 持它完成「分配 seq →
+	// 写 WAL 缓冲 → 入队」，但不覆盖之后的 fsync 等待，否则并发写无法组提交。
+	// fullRebuild/Close 持它来原子地关闭写路径。
 	writeGate sync.Mutex
+	// appendWG 统计已写完 WAL 缓冲、正在等 fsync 的写请求。
+	// fullRebuild/Close 在替换或关闭 WAL 前必须等它归零。
+	appendWG sync.WaitGroup
 	// log 是引擎日志器（对账降级、索引异常等关键事件必须留痕）。
 	log *slog.Logger
-	// syncLoop 负责把「低写入速率下未达到 SyncEvery 的尾部记录」按 SyncTimeout
-	// 主动 fsync，避免它们无限期留在缓冲区里。
+	// syncLoop 负责把「没有写请求在等、因而没有 leader 去 fsync」的尾部记录
+	// 按 SyncTimeout 主动 fsync（主要覆盖扫描对账的 wal.Append 路径），
+	// 避免它们无限期留在缓冲区里。
 	stopSync  chan struct{}
 	syncDone  chan struct{}
 	syncEvery time.Duration
@@ -301,6 +307,10 @@ func (e *Engine) recover() error {
 		return e.fullRebuild()
 	}
 	e.seq = e.ix.appliedSeq
+
+	if err := pruneSnapshots(e.dir, m.SnapshotFile); err != nil {
+		e.log.Warn("catalog: prune orphan snapshots", "err", err)
+	}
 	return nil
 }
 
@@ -354,6 +364,10 @@ func (e *Engine) fullRebuild() error {
 	// 关闭入队，
 	e.writeGate.Lock()
 	defer e.writeGate.Unlock()
+
+	// 等已进入 WaitDurable 的写请求完成：它们还挂在旧 WAL 上等 fsync，
+	// 提前替换/关闭旧 WAL 会让它们拿到 errWalClosed。
+	e.appendWG.Wait()
 
 	// 重建前排空 apply 队列：否则队列里残留的事件会在重建完成后
 	e.drainApply()
@@ -421,6 +435,11 @@ func (e *Engine) fullRebuild() error {
 	}); err != nil {
 		return err
 	}
+	// MANIFEST 已切到新代：旧快照不再被任何路径引用，可以回收。
+	// 必须在新 MANIFEST 原子切换之后删，否则崩溃窗口里旧 MANIFEST 会指向已删文件。
+	if err := pruneSnapshots(e.dir, fmt.Sprintf("snap-%d.sst", newGen)); err != nil {
+		e.log.Warn("catalog: prune old snapshots", "gen", newGen, "err", err)
+	}
 
 	wal, err := NewWal(e.dir, newGen, e.cfg.Wal)
 	if err != nil {
@@ -445,7 +464,6 @@ func (e *Engine) fullRebuild() error {
 }
 
 // changeLogSeq 返回变更日志当前的末尾序号（无变更日志时返回 0）。
-//
 // 用于校准增量对账游标：重建后 sidecar 已是全部真相，
 // 游标应直接对齐到日志末尾，避免重放历史变更。
 func (e *Engine) changeLogSeq() uint64 {
@@ -461,28 +479,38 @@ func (e *Engine) changeLogSeq() uint64 {
 }
 
 func (e *Engine) Append(ev Event) error {
-	// 写路径闸门：覆盖「分配 seq → 落 WAL → 入队」整段，
+	// 写路径闸门：覆盖「分配 seq → 写 WAL 缓冲 → 入队」整段，
 	// 使 fullRebuild 能原子地关闭写路径（见 writeGate 注释）。
+	// fsync 等待放在闸门之外，让并发写请求能在 WAL 层合并成一次 fsync。
 	e.writeGate.Lock()
-	defer e.writeGate.Unlock()
 
 	e.mu.Lock()
 	e.seq++
 	ev.Doc.Seq = e.seq
 	seq := e.seq
-	// 同步落 WAL：等 fsync 返回后才继续。这是写路径上唯一的持久化屏障。
-	if err := e.wal.AppendDurable(seq, ev); err != nil {
+	// 只写 WAL 缓冲，不在这里等 fsync；持久化屏障在锁外由 WaitDurable 完成。
+	if err := e.wal.Append(seq, ev); err != nil {
 		e.mu.Unlock()
+		e.writeGate.Unlock()
 		return err
 	}
+	wal := e.wal
+	e.appendWG.Add(1)
 	e.mu.Unlock()
 
-	// 异步投递索引构建。队列满时阻塞（背压），不丢事件。
+	// 入队必须仍在闸门内：保证 apply 顺序 = seq 顺序。
+	// 不能放进 e.mu 里 —— applyQ 满时 applier 还要拿 e.mu，会互相等待。
 	e.applyQ <- ev
-	return nil
+	e.writeGate.Unlock()
+
+	// 持久化屏障：并发调用在这里排队，由 WaitDurable 的 leader/follower
+	// 共享同一次 fsync。返回时本条记录已落盘。
+	err := wal.WaitDurable(seq)
+	e.appendWG.Done()
+	return err
 }
 
-// 仅供测试与需要
+// AppendSync 仅供测试
 func (e *Engine) AppendSync(ev Event) error {
 	if err := e.Append(ev); err != nil {
 		return err
@@ -504,14 +532,7 @@ func (e *Engine) WaitApplied(seq uint64) {
 	}
 }
 
-// Snapshot 把当前索引落快照、截断 WAL、更新 manifest。
-//
-// **必须先排空 apply 队列**：快照的内容是「已 apply 的索引」，
-// 而 WAL 截断会删掉「已落盘的记录」。如果两者之间有 gap
-// （WAL 里有、索引里还没有的记录），截断就会把那些记录永久删掉 ——
-// 它们从未进入快照，也不再存在于 WAL，重启后数据丢失。
-//
-// 所以顺序是：drain（索引追上 WAL）→ 写快照 → 截断 WAL。
+// Snapshot 仅测试使用
 func (e *Engine) Snapshot() error {
 	// 先排空 apply 队列，让索引追上 WAL。
 	e.drainApply()
@@ -537,7 +558,7 @@ func (e *Engine) writeManifestLocked() error {
 
 func (e *Engine) snapshotLocked() error {
 	// 先封口当前段，让所有已写记录进入 sealed，才能被截断回收
-	if err := e.wal.Seal(); err != nil {
+	if err := e.wal.seal(); err != nil {
 		return err
 	}
 	// 后端刷盘：LSM 刷 memtable 成 SSTable；B+ 树刷脏页 + checkpoint。
@@ -578,6 +599,11 @@ func (e *Engine) snapshotLocked() error {
 
 // Close 停止定时 fsync，排空 apply 队列，封口 WAL，关闭后端。
 func (e *Engine) Close() error {
+	// 先关写路径闸门并等在途 fsync，避免还有人用 WAL 时把它关掉。
+	e.writeGate.Lock()
+	defer e.writeGate.Unlock()
+	e.appendWG.Wait()
+
 	close(e.stopSync)
 	<-e.syncDone
 	// 停 applier：它会把队列里剩余的事件排空后再退出，
@@ -594,9 +620,7 @@ func (e *Engine) Close() error {
 	return e.wal.Close()
 }
 
-// Rebuild 以 sidecar 为唯一真相重建全量索引（管理端 reindex 使用）。
-// 重建前必须**关闭写路径并排空 apply 队列**：否则队列里残留的事件会在重建完成后
-// 被 apply 到新索引上，把重建结果覆盖掉（新旧 gen 混在一起）。
+// Rebuild 接口重载
 func (e *Engine) Rebuild() error {
 	// fullRebuild 内部自行关闸门 + 加锁（它替换整个索引后端）。
 	return e.fullRebuild()

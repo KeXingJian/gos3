@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // snapshotPath 返回指定 gen 的快照文件路径。
@@ -107,4 +108,28 @@ func readSnapshotInto(path string, ix *memoryIndex) (docs, maxSeq uint64, err er
 	}
 	ix.appliedSeq = maxSeq
 	return docs, maxSeq, nil
+}
+
+func pruneSnapshots(dir, keep string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasPrefix(name, "snap-") || name == keep {
+			continue
+		}
+		if !strings.HasSuffix(name, ".sst") && !strings.HasSuffix(name, ".sst.tmp") {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }

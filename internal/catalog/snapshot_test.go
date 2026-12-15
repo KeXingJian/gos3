@@ -3,6 +3,7 @@ package catalog
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -93,5 +94,33 @@ func TestSnapshotCorrupt(t *testing.T) {
 	os.WriteFile(path, data, 0o644)
 	if _, _, err := readSnapshotInto(path, newTestIndex(testIndexCfg())); err == nil {
 		t.Fatal("expected error on corrupt snapshot")
+	}
+}
+func TestPruneSnapshots(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"snap-0.sst", "snap-1.sst", "snap-0.sst.tmp", "snap-1.sst.tmp", "sst-0-000001.sst", "MANIFEST"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pruneSnapshots(dir, "snap-1.sst"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"snap-0.sst", "snap-0.sst.tmp", "snap-1.sst.tmp"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s should be pruned (stat err=%v)", name, err)
+		}
+	}
+	for _, name := range []string{"snap-1.sst", "sst-0-000001.sst", "MANIFEST"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("%s should be kept: %v", name, err)
+		}
+	}
+	// keep 为空：不保留任何快照。
+	if err := pruneSnapshots(dir, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "snap-1.sst")); !os.IsNotExist(err) {
+		t.Fatal("snap-1.sst should be pruned when keep is empty")
 	}
 }

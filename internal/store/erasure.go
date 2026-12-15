@@ -481,15 +481,6 @@ func (e *Erasure) PutObject(ctx context.Context, bucket, object string, data io.
 }
 
 // StatVersion 返回对象**指定版本**的权威元数据（供 Catalog 增量对账回查 sidecar）。
-//
-// 与 StatObject 的区别：
-//   - StatObject 对删除标记返回 ErrDeleteMarker；
-//   - StatVersion 对删除标记**正常返回**（DeleteMarker=true），
-//     因为删除标记本身也是索引里的一条 Doc，必须能被对账看到。
-//
-// versionID 为空表示取最新版本（与 resolveVersion 的语义一致）。
-// 元数据按 quorum 归约读取（readMetaQuorum），单盘脏元数据不会被采用。
-// 返回值带 IsLatest：sidecar 的版本顺序（Versions[0]）是「谁是最新版本」的唯一权威。
 func (e *Erasure) StatVersion(ctx context.Context, bucket, object, versionID string) (VersionInfo, error) {
 	if !validBucketName(bucket) {
 		return VersionInfo{}, ErrInvalidBucketName
