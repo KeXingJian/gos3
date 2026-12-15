@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -115,5 +116,79 @@ func TestWalGroupCommitDurability(t *testing.T) {
 	w2.Replay(func(seq uint64, op Op, doc *Doc) error { cnt++; return nil })
 	if cnt != 3 {
 		t.Fatalf("replayed %d, want 3", cnt)
+	}
+}
+
+// TestWaitDurableBatchesConcurrentWaiters 验证多个等待者共享同一次 fsync。
+//
+// 所有记录先进入缓冲，再由 N 个 waiter 同时等持久化：第一个 leader 的
+// target 覆盖全部记录，其余 waiter 醒来时 syncedSeq 已越过自己的 seq。
+func TestWaitDurableBatchesConcurrentWaiters(t *testing.T) {
+	dir := t.TempDir()
+	cfg := WalConfig{Dir: dir, SyncEvery: 1}
+	w, err := NewWal(dir, 1, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 64
+	for i := 1; i <= n; i++ {
+		d := Doc{Bucket: "b", Key: fmt.Sprintf("k%03d", i), VersionID: "v", IsLatest: true}
+		if err := w.Append(uint64(i), Event{Op: OpPut, Doc: d}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	start := make(chan struct{})
+	errCh := make(chan error, n)
+	var wg sync.WaitGroup
+	for i := 1; i <= n; i++ {
+		wg.Add(1)
+		go func(seq uint64) {
+			defer wg.Done()
+			<-start
+			errCh <- w.WaitDurable(seq)
+		}(uint64(i))
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := w.SyncCount(); got != 1 {
+		t.Fatalf("fsync count = %d, want 1 (all waiters should share one fsync)", got)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestWaitDurableDuringSeal 验证封口期间等待持久化的调用不会报 errWalSealing，
+// 而是等封口把当前段刷盘后按 syncedSeq 判定成功。
+func TestWaitDurableDuringSeal(t *testing.T) {
+	dir := t.TempDir()
+	w, err := NewWal(dir, 1, WalConfig{Dir: dir, SyncEvery: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 20; i++ {
+		seq := uint64(i)
+		d := Doc{Bucket: "b", Key: fmt.Sprintf("k%03d", i), VersionID: "v", IsLatest: true}
+		if err := w.Append(seq, Event{Op: OpPut, Doc: d}); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- w.WaitDurable(seq) }()
+		if err := w.Seal(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("WaitDurable(%d) during seal: %v", seq, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -98,12 +98,18 @@ type Engine struct {
 
 	// mu 保护 ix/gen/seq/wal：写路径（Append/Rebuild）拿写锁，查询/Status 拿读锁。
 	mu sync.RWMutex
-	// writeGate 是写路径闸门（二值信号量）：Append 全程持有，
+	// writeGate 是写路径闸门（二值信号量）：Append 持它完成「分配 seq →
+	// 写 WAL 缓冲 → 入队」，但不覆盖之后的 fsync 等待，否则并发写无法组提交。
+	// fullRebuild/Close 持它来原子地关闭写路径。
 	writeGate sync.Mutex
+	// appendWG 统计已写完 WAL 缓冲、正在等 fsync 的写请求。
+	// fullRebuild/Close 在替换或关闭 WAL 前必须等它归零。
+	appendWG sync.WaitGroup
 	// log 是引擎日志器（对账降级、索引异常等关键事件必须留痕）。
 	log *slog.Logger
-	// syncLoop 负责把「低写入速率下未达到 SyncEvery 的尾部记录」按 SyncTimeout
-	// 主动 fsync，避免它们无限期留在缓冲区里。
+	// syncLoop 负责把「没有写请求在等、因而没有 leader 去 fsync」的尾部记录
+	// 按 SyncTimeout 主动 fsync（主要覆盖扫描对账的 wal.Append 路径），
+	// 避免它们无限期留在缓冲区里。
 	stopSync  chan struct{}
 	syncDone  chan struct{}
 	syncEvery time.Duration
@@ -359,6 +365,10 @@ func (e *Engine) fullRebuild() error {
 	e.writeGate.Lock()
 	defer e.writeGate.Unlock()
 
+	// 等已进入 WaitDurable 的写请求完成：它们还挂在旧 WAL 上等 fsync，
+	// 提前替换/关闭旧 WAL 会让它们拿到 errWalClosed。
+	e.appendWG.Wait()
+
 	// 重建前排空 apply 队列：否则队列里残留的事件会在重建完成后
 	e.drainApply()
 	e.mu.Lock()
@@ -454,7 +464,6 @@ func (e *Engine) fullRebuild() error {
 }
 
 // changeLogSeq 返回变更日志当前的末尾序号（无变更日志时返回 0）。
-//
 // 用于校准增量对账游标：重建后 sidecar 已是全部真相，
 // 游标应直接对齐到日志末尾，避免重放历史变更。
 func (e *Engine) changeLogSeq() uint64 {
@@ -470,25 +479,35 @@ func (e *Engine) changeLogSeq() uint64 {
 }
 
 func (e *Engine) Append(ev Event) error {
-	// 写路径闸门：覆盖「分配 seq → 落 WAL → 入队」整段，
+	// 写路径闸门：覆盖「分配 seq → 写 WAL 缓冲 → 入队」整段，
 	// 使 fullRebuild 能原子地关闭写路径（见 writeGate 注释）。
+	// fsync 等待放在闸门之外，让并发写请求能在 WAL 层合并成一次 fsync。
 	e.writeGate.Lock()
-	defer e.writeGate.Unlock()
 
 	e.mu.Lock()
 	e.seq++
 	ev.Doc.Seq = e.seq
 	seq := e.seq
-	// 同步落 WAL：等 fsync 返回后才继续。这是写路径上唯一的持久化屏障。
-	if err := e.wal.AppendDurable(seq, ev); err != nil {
+	// 只写 WAL 缓冲，不在这里等 fsync；持久化屏障在锁外由 WaitDurable 完成。
+	if err := e.wal.Append(seq, ev); err != nil {
 		e.mu.Unlock()
+		e.writeGate.Unlock()
 		return err
 	}
+	wal := e.wal
+	e.appendWG.Add(1)
 	e.mu.Unlock()
 
-	// 异步投递索引构建。队列满时阻塞（背压），不丢事件。
+	// 入队必须仍在闸门内：保证 apply 顺序 = seq 顺序。
+	// 不能放进 e.mu 里 —— applyQ 满时 applier 还要拿 e.mu，会互相等待。
 	e.applyQ <- ev
-	return nil
+	e.writeGate.Unlock()
+
+	// 持久化屏障：并发调用在这里排队，由 WaitDurable 的 leader/follower
+	// 共享同一次 fsync。返回时本条记录已落盘。
+	err := wal.WaitDurable(seq)
+	e.appendWG.Done()
+	return err
 }
 
 // 仅供测试与需要
@@ -587,6 +606,11 @@ func (e *Engine) snapshotLocked() error {
 
 // Close 停止定时 fsync，排空 apply 队列，封口 WAL，关闭后端。
 func (e *Engine) Close() error {
+	// 先关写路径闸门并等在途 fsync，避免还有人用 WAL 时把它关掉。
+	e.writeGate.Lock()
+	defer e.writeGate.Unlock()
+	e.appendWG.Wait()
+
 	close(e.stopSync)
 	<-e.syncDone
 	// 停 applier：它会把队列里剩余的事件排空后再退出，
