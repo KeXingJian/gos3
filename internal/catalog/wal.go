@@ -380,9 +380,6 @@ func (w *Wal) seal() error {
 	return w.sealLocked()
 }
 
-// Seal 封口当前段并打开新段（导出给引擎在快照前调用，使当前记录进入 sealed 可被截断）。
-func (w *Wal) Seal() error { return w.seal() }
-
 // Close 封口当前段并关闭（不打开新段）。
 func (w *Wal) Close() error {
 	w.mu.Lock()

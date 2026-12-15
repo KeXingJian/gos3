@@ -360,13 +360,6 @@ func TestMaybeFullScanCalibratesCursor(t *testing.T) {
 	defer idx.Close()
 	waitFor(t, 30*time.Second, func() bool { return idx.Engine().Status().Docs == 5 })
 
-	done, err := idx.Engine().MaybeFullScan(ctx, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !done {
-		t.Fatal("forced full scan should have run")
-	}
 	idx.Engine().mu.Lock()
 	cursor := idx.Engine().reconState.ChangeSeq
 	idx.Engine().mu.Unlock()

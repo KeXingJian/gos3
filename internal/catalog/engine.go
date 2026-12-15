@@ -510,7 +510,7 @@ func (e *Engine) Append(ev Event) error {
 	return err
 }
 
-// 仅供测试与需要
+// AppendSync 仅供测试
 func (e *Engine) AppendSync(ev Event) error {
 	if err := e.Append(ev); err != nil {
 		return err
@@ -532,14 +532,7 @@ func (e *Engine) WaitApplied(seq uint64) {
 	}
 }
 
-// Snapshot 把当前索引落快照、截断 WAL、更新 manifest。
-//
-// **必须先排空 apply 队列**：快照的内容是「已 apply 的索引」，
-// 而 WAL 截断会删掉「已落盘的记录」。如果两者之间有 gap
-// （WAL 里有、索引里还没有的记录），截断就会把那些记录永久删掉 ——
-// 它们从未进入快照，也不再存在于 WAL，重启后数据丢失。
-//
-// 所以顺序是：drain（索引追上 WAL）→ 写快照 → 截断 WAL。
+// Snapshot 仅测试使用
 func (e *Engine) Snapshot() error {
 	// 先排空 apply 队列，让索引追上 WAL。
 	e.drainApply()
@@ -565,7 +558,7 @@ func (e *Engine) writeManifestLocked() error {
 
 func (e *Engine) snapshotLocked() error {
 	// 先封口当前段，让所有已写记录进入 sealed，才能被截断回收
-	if err := e.wal.Seal(); err != nil {
+	if err := e.wal.seal(); err != nil {
 		return err
 	}
 	// 后端刷盘：LSM 刷 memtable 成 SSTable；B+ 树刷脏页 + checkpoint。
@@ -627,9 +620,7 @@ func (e *Engine) Close() error {
 	return e.wal.Close()
 }
 
-// Rebuild 以 sidecar 为唯一真相重建全量索引（管理端 reindex 使用）。
-// 重建前必须**关闭写路径并排空 apply 队列**：否则队列里残留的事件会在重建完成后
-// 被 apply 到新索引上，把重建结果覆盖掉（新旧 gen 混在一起）。
+// Rebuild 接口重载
 func (e *Engine) Rebuild() error {
 	// fullRebuild 内部自行关闸门 + 加锁（它替换整个索引后端）。
 	return e.fullRebuild()

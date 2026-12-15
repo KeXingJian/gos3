@@ -63,15 +63,15 @@ type ChangeRecord struct {
 
 // ChangeLog 是对象元数据的变更日志（append-only）。
 type ChangeLog struct {
-	dir  string
-	mu   sync.Mutex
-	f    *os.File
-	w    *bufio.Writer
-	seq  uint64
-	seg  int
+	dir        string
+	mu         sync.Mutex
+	f          *os.File
+	w          *bufio.Writer
+	seq        uint64
+	seg        int
 	maxRecords int
-	records int
-	log  slogLogger
+	records    int
+	log        slogLogger
 }
 
 // slogLogger 是本包内的最小日志接口（避免为 changelog 单独引入依赖）。
@@ -244,10 +244,6 @@ func (c *ChangeLog) Close() error {
 }
 
 // ReadSince 读取 seq > since 的全部变更记录，按 seq 升序。
-//
-// 读取所有段（从最早段开始），跳过 seq <= since 的记录。
-// 段文件被滚动或删除后，早期记录不可得；此时返回的记录可能不完整，
-// 调用方应通过「对账后重新校准游标」来保证最终一致。
 func (c *ChangeLog) ReadSince(since uint64) ([]ChangeRecord, error) {
 	// 先把缓冲刷到文件：否则刚写入、还没落盘的记录读不到。
 	c.mu.Lock()

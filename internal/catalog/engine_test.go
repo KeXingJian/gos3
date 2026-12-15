@@ -196,7 +196,7 @@ func TestRebuildPurgesOldGenFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e2.Close()
-	if err := e2.Rebuild(); err != nil {
+	if err := e2.fullRebuild(); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range old {
@@ -258,7 +258,7 @@ func TestRebuildPrunesOldSnapshots(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e2.Close()
-	if err := e2.Rebuild(); err != nil {
+	if err := e2.fullRebuild(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(snapshotPath(dir, 0)); !os.IsNotExist(err) {

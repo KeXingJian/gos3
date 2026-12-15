@@ -181,7 +181,7 @@ func TestWaitDurableDuringSeal(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() { done <- w.WaitDurable(seq) }()
-		if err := w.Seal(); err != nil {
+		if err := w.seal(); err != nil {
 			t.Fatal(err)
 		}
 		if err := <-done; err != nil {
