@@ -501,6 +501,350 @@ func (s *lsmStore) tomb(k Keyspace) *omap {
 	return m
 }
 
+// flushKeyspace 把某个键空间的 memtable 与墓碑表刷成 L0 sstable。
+func (s *lsmStore) flushKeyspace(k Keyspace) error {
+	m, ok := s.mems[k]
+	if !ok {
+		return nil
+	}
+	tb := s.tombs[k]
+	if m.Len() == 0 && tb.Len() == 0 {
+		return nil
+	}
+	name := fmt.Sprintf("sst-%d-l0-%s-%06d.sst", s.gen, k.String(), s.sstSeq)
+	s.sstSeq++
+	w, err := newSSTWriterOpt(filepath.Join(s.dir, name), 0, k, s.cfg.NoBloom)
+	if err != nil {
+		return err
+	}
+	// 墓碑与普通键合并成一条有序流。
+	keys := map[string][]byte{}
+	it := m.Seek(nil)
+	for it.Valid() {
+		keys[string(it.Key())] = it.Key()
+		it.Next()
+	}
+	it.Release()
+	it = tb.Seek(nil)
+	for it.Valid() {
+		keys[string(it.Key())] = it.Key()
+		it.Next()
+	}
+	it.Release()
+	sorted := make([][]byte, 0, len(keys))
+	for _, kk := range keys {
+		sorted = append(sorted, kk)
+	}
+	sort.Slice(sorted, func(i, j int) bool { return compareBytes(sorted[i], sorted[j]) < 0 })
+	for _, key := range sorted {
+		if td, isTomb := tb.Get(key); isTomb {
+			// 墓碑：带上 Seq，便于与更旧的值比较。
+			// 墓碑的 Doc 内容为空，但它必须仍然是一个**可解码的完整 Doc**，
+			// 否则记录长度与内容对不上，解码时会报 "doc truncated"。
+			if err := w.add(key, td, true); err != nil {
+				w.abort()
+				return err
+			}
+			continue
+		}
+		d, ok := m.Get(key)
+		if !ok {
+			continue
+		}
+		if err := w.add(key, d, false); err != nil {
+			w.abort()
+			return err
+		}
+	}
+	st, err := w.finish()
+	if err != nil {
+		w.abort()
+		return err
+	}
+	r, err := openSSTable(st.path, 0)
+	if err != nil {
+		return err
+	}
+	s.levels[0] = append(s.levels[0], r)
+	s.mems[k] = newOmap()
+	s.tombs[k] = newOmap()
+	return s.maybeCompact()
+}
+
+// flushAll 把所有键空间的 memtable 刷盘。
+func (s *lsmStore) flushAll() error {
+	for k := range s.mems {
+		if err := s.flushKeyspace(k); err != nil {
+			return err
+		}
+	}
+	for k := range s.tombs {
+		if err := s.flushKeyspace(k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// maybeCompact 在层文件数超阈值时向下一层合并。
+func (s *lsmStore) maybeCompact() error {
+	for li := 0; li < len(lsmLevelSizes)-1; li++ {
+		if len(s.levels[li]) <= lsmLevelSizes[li] {
+			continue
+		}
+		if err := s.compactLevel(li); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// compactLevel 把第 li 层超出阈值的文件合并到第 li+1 层。
+//
+// 合并语义与真实 LSM 一致：同键取**较新**的一份（层号小的优先），
+// 因此合并不会丢数据；被合并的旧文件删除。
+func (s *lsmStore) compactLevel(li int) error {
+	excess := len(s.levels[li]) - lsmLevelSizes[li]
+	if excess <= 0 {
+		return nil
+	}
+	// 只合并**同一键空间**的文件。
+	//
+	// 不同键空间的文件混在一个层里（每个键空间各自刷盘，落到同一层），
+	// 若按层的前 N 个文件合并，会把别的键空间的文件一起搬走 ——
+	// 那些文件的数据会丢失（被跳过后仍被删除）。
+	//
+	// 因此这里按键空间分组，每个键空间各自合并。
+	for _, ks := range s.keyspacesInLevel(li) {
+		if err := s.compactLevelKS(li, ks); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// keyspacesInLevel 返回某层里出现的所有键空间。
+func (s *lsmStore) keyspacesInLevel(li int) []Keyspace {
+	seen := map[Keyspace]bool{}
+	var out []Keyspace
+	for _, r := range s.levels[li] {
+		if !seen[r.st.ks] {
+			seen[r.st.ks] = true
+			out = append(out, r.st.ks)
+		}
+	}
+	return out
+}
+
+// compactLevelKS 把第 li 层里属于键空间 ks 的文件合并到第 li+1 层。
+func (s *lsmStore) compactLevelKS(li int, ks Keyspace) error {
+	// 收集该键空间在第 li 层的文件。
+	var idxs []int
+	for i, r := range s.levels[li] {
+		if r.st.ks == ks {
+			idxs = append(idxs, i)
+		}
+	}
+	limit := lsmLevelSizes[li]
+	excess := len(idxs) - limit
+	if excess <= 0 {
+		return nil
+	}
+	// 取最早的 excess 个文件合并（先老后新）。
+	picked := idxs[:excess]
+	merge := make([]*sstReader, 0, len(picked))
+	keep := make([]bool, len(s.levels[li]))
+	for _, i := range picked {
+		keep[i] = true
+		merge = append(merge, s.levels[li][i])
+	}
+	// 从层里移除被合并的文件。
+	var rest []*sstReader
+	for i, r := range s.levels[li] {
+		if !keep[i] {
+			rest = append(rest, r)
+		}
+	}
+	s.levels[li] = rest
+
+	type kv struct {
+		key  []byte
+		doc  *Doc
+		tomb bool
+	}
+	var all []kv
+	// 倒序收集（新文件在后 → 同键时新文件先出现 → 去重保留新的）。
+	for fi := len(merge) - 1; fi >= 0; fi-- {
+		r := merge[fi]
+		if r.st.ks != ks {
+			continue
+		}
+		data, err := os.ReadFile(r.st.path)
+		if err != nil {
+			return err
+		}
+		rest := data[:r.st.records]
+		for len(rest) > 0 {
+			_, k, doc, tomb, n, err := decodeSSTRecord(rest)
+			if err != nil {
+				return err
+			}
+			all = append(all, kv{key: k, doc: doc, tomb: tomb})
+			rest = rest[n:]
+		}
+	}
+	// 按键排序（稳定）：同键保持收集顺序（新 → 旧）。
+	sort.SliceStable(all, func(i, j int) bool {
+		return compareBytes(all[i].key, all[j].key) < 0
+	})
+	// 去重：同键保留第一个（新）。
+	dedup := make([]kv, 0, len(all))
+	for i, e := range all {
+		if i > 0 && compareBytes(all[i-1].key, e.key) == 0 {
+			continue
+		}
+		dedup = append(dedup, e)
+	}
+	name := fmt.Sprintf("sst-%d-l%d-%s-%06d.sst", s.gen, li+1, ks.String(), s.sstSeq)
+	s.sstSeq++
+	w, err := newSSTWriterOpt(filepath.Join(s.dir, name), li+1, ks, s.cfg.NoBloom)
+	if err != nil {
+		return err
+	}
+	for _, e := range dedup {
+		if err := w.add(e.key, e.doc, e.tomb); err != nil {
+			w.abort()
+			return err
+		}
+	}
+	st, err := w.finish()
+	if err != nil {
+		w.abort()
+		return err
+	}
+	r, err := openSSTable(st.path, li+1)
+	if err != nil {
+		return err
+	}
+	s.levels[li+1] = append(s.levels[li+1], r)
+	for _, r := range merge {
+		r.file.Close()
+		_ = os.Remove(r.st.path)
+	}
+	s.compactionCount++
+	return nil
+}
+
+// Flush 把所有 memtable 刷盘，返回已持久化的文件清单。
+func (s *lsmStore) Flush() ([]string, error) {
+	if err := s.flushAll(); err != nil {
+		return nil, err
+	}
+	var files []string
+	for li := range s.levels {
+		for _, r := range s.levels[li] {
+			files = append(files, filepath.Base(r.st.path))
+		}
+	}
+	return files, nil
+}
+
+// Recover 从磁盘恢复：按 MANIFEST 给出的文件清单加载 sstable。
+func (s *lsmStore) Recover(files []string) error {
+	for _, name := range files {
+		if !strings.HasPrefix(name, "sst-") || !strings.HasSuffix(name, ".sst") {
+			continue
+		}
+		// 文件名：sst-<gen>-l<level>-<ks>-<seq>.sst
+		parts := strings.Split(name, "-")
+		if len(parts) < 5 || !strings.HasPrefix(parts[2], "l") {
+			return fmt.Errorf("catalog: invalid sst filename %q", name)
+		}
+		level, err := strconv.Atoi(parts[2][1:])
+		if err != nil {
+			return err
+		}
+		r, err := openSSTable(filepath.Join(s.dir, name), level)
+		if err != nil {
+			return err
+		}
+		for len(s.levels) <= level {
+			s.levels = append(s.levels, nil)
+		}
+		s.levels[level] = append(s.levels[level], r)
+	}
+	return nil
+}
+
+// purgeOldFiles 删除目录里**非本代**的 sstable 文件。
+//
+// 只能在句柄全部释放后调用（换代收尾）：被占用的文件删不掉，
+// 残留的旧代文件会污染下一代。
+func (s *lsmStore) purgeOldFiles() {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return
+	}
+	prefix := fmt.Sprintf("sst-%d-", s.gen)
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "sst-") || !strings.HasSuffix(name, ".sst") {
+			continue
+		}
+		if strings.HasPrefix(name, prefix) {
+			continue // 本代文件保留
+		}
+		_ = os.Remove(filepath.Join(s.dir, name))
+	}
+}
+
+// Reset 清空后端内存态并切换到新代（gen）。
+func (s *lsmStore) Reset(gen uint64) error {
+	for li := range s.levels {
+		for _, r := range s.levels[li] {
+			_ = r.file.Close()
+		}
+		s.levels[li] = nil
+	}
+	s.gen = gen
+	s.mems = map[Keyspace]*omap{}
+	s.tombs = map[Keyspace]*omap{}
+	s.compactionCount = 0
+	s.sstSeq = 0
+	return nil
+}
+
+// Close 关闭后端。
+func (s *lsmStore) Close() error {
+	for li := range s.levels {
+		for _, r := range s.levels[li] {
+			r.file.Close()
+		}
+	}
+	return nil
+}
+
+// Stats 返回后端状态摘要。
+func (s *lsmStore) Stats() StoreStats {
+	st := StoreStats{
+		Levels:       len(s.levels),
+		Compactions:  s.compactionCount,
+		BloomChecked: s.bloomChecked,
+		BloomSkipped: s.bloomSkipped,
+	}
+	for li := range s.levels {
+		st.Files += len(s.levels[li])
+		for _, r := range s.levels[li] {
+			st.Keys += r.st.entries
+		}
+	}
+	for _, m := range s.mems {
+		st.Keys += m.Len()
+	}
+	st.DiskBytes = dirSize(s.dir)
+	return st
+}
+
 // Get 点查：memtable 优先（最新），再逐层查 SSTable（层号小者更新）。
 func (h *lsmKS) Get(key []byte) (*Doc, bool) {
 	s := h.store
@@ -887,350 +1231,6 @@ func (it *lsmIter) step(i int) {
 		}
 	}
 	it.curs[i] = nil
-}
-
-// flushKeyspace 把某个键空间的 memtable 与墓碑表刷成 L0 sstable。
-func (s *lsmStore) flushKeyspace(k Keyspace) error {
-	m, ok := s.mems[k]
-	if !ok {
-		return nil
-	}
-	tb := s.tombs[k]
-	if m.Len() == 0 && tb.Len() == 0 {
-		return nil
-	}
-	name := fmt.Sprintf("sst-%d-%s-%06d.sst", s.gen, k.String(), s.sstSeq)
-	s.sstSeq++
-	w, err := newSSTWriterOpt(filepath.Join(s.dir, name), 0, k, s.cfg.NoBloom)
-	if err != nil {
-		return err
-	}
-	// 墓碑与普通键合并成一条有序流。
-	keys := map[string][]byte{}
-	it := m.Seek(nil)
-	for it.Valid() {
-		keys[string(it.Key())] = it.Key()
-		it.Next()
-	}
-	it.Release()
-	it = tb.Seek(nil)
-	for it.Valid() {
-		keys[string(it.Key())] = it.Key()
-		it.Next()
-	}
-	it.Release()
-	sorted := make([][]byte, 0, len(keys))
-	for _, kk := range keys {
-		sorted = append(sorted, kk)
-	}
-	sort.Slice(sorted, func(i, j int) bool { return compareBytes(sorted[i], sorted[j]) < 0 })
-	for _, key := range sorted {
-		if td, isTomb := tb.Get(key); isTomb {
-			// 墓碑：带上 Seq，便于与更旧的值比较。
-			// 墓碑的 Doc 内容为空，但它必须仍然是一个**可解码的完整 Doc**，
-			// 否则记录长度与内容对不上，解码时会报 "doc truncated"。
-			if err := w.add(key, td, true); err != nil {
-				w.abort()
-				return err
-			}
-			continue
-		}
-		d, ok := m.Get(key)
-		if !ok {
-			continue
-		}
-		if err := w.add(key, d, false); err != nil {
-			w.abort()
-			return err
-		}
-	}
-	st, err := w.finish()
-	if err != nil {
-		w.abort()
-		return err
-	}
-	r, err := openSSTable(st.path, 0)
-	if err != nil {
-		return err
-	}
-	s.levels[0] = append(s.levels[0], r)
-	s.mems[k] = newOmap()
-	s.tombs[k] = newOmap()
-	return s.maybeCompact()
-}
-
-// flushAll 把所有键空间的 memtable 刷盘。
-func (s *lsmStore) flushAll() error {
-	for k := range s.mems {
-		if err := s.flushKeyspace(k); err != nil {
-			return err
-		}
-	}
-	for k := range s.tombs {
-		if err := s.flushKeyspace(k); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// maybeCompact 在层文件数超阈值时向下一层合并。
-func (s *lsmStore) maybeCompact() error {
-	for li := 0; li < len(lsmLevelSizes)-1; li++ {
-		if len(s.levels[li]) <= lsmLevelSizes[li] {
-			continue
-		}
-		if err := s.compactLevel(li); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// compactLevel 把第 li 层超出阈值的文件合并到第 li+1 层。
-//
-// 合并语义与真实 LSM 一致：同键取**较新**的一份（层号小的优先），
-// 因此合并不会丢数据；被合并的旧文件删除。
-func (s *lsmStore) compactLevel(li int) error {
-	excess := len(s.levels[li]) - lsmLevelSizes[li]
-	if excess <= 0 {
-		return nil
-	}
-	// 只合并**同一键空间**的文件。
-	//
-	// 不同键空间的文件混在一个层里（每个键空间各自刷盘，落到同一层），
-	// 若按层的前 N 个文件合并，会把别的键空间的文件一起搬走 ——
-	// 那些文件的数据会丢失（被跳过后仍被删除）。
-	//
-	// 因此这里按键空间分组，每个键空间各自合并。
-	for _, ks := range s.keyspacesInLevel(li) {
-		if err := s.compactLevelKS(li, ks); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// keyspacesInLevel 返回某层里出现的所有键空间。
-func (s *lsmStore) keyspacesInLevel(li int) []Keyspace {
-	seen := map[Keyspace]bool{}
-	var out []Keyspace
-	for _, r := range s.levels[li] {
-		if !seen[r.st.ks] {
-			seen[r.st.ks] = true
-			out = append(out, r.st.ks)
-		}
-	}
-	return out
-}
-
-// compactLevelKS 把第 li 层里属于键空间 ks 的文件合并到第 li+1 层。
-func (s *lsmStore) compactLevelKS(li int, ks Keyspace) error {
-	// 收集该键空间在第 li 层的文件。
-	var idxs []int
-	for i, r := range s.levels[li] {
-		if r.st.ks == ks {
-			idxs = append(idxs, i)
-		}
-	}
-	limit := lsmLevelSizes[li]
-	excess := len(idxs) - limit
-	if excess <= 0 {
-		return nil
-	}
-	// 取最早的 excess 个文件合并（先老后新）。
-	picked := idxs[:excess]
-	merge := make([]*sstReader, 0, len(picked))
-	keep := make([]bool, len(s.levels[li]))
-	for _, i := range picked {
-		keep[i] = true
-		merge = append(merge, s.levels[li][i])
-	}
-	// 从层里移除被合并的文件。
-	var rest []*sstReader
-	for i, r := range s.levels[li] {
-		if !keep[i] {
-			rest = append(rest, r)
-		}
-	}
-	s.levels[li] = rest
-
-	type kv struct {
-		key  []byte
-		doc  *Doc
-		tomb bool
-	}
-	var all []kv
-	// 倒序收集（新文件在后 → 同键时新文件先出现 → 去重保留新的）。
-	for fi := len(merge) - 1; fi >= 0; fi-- {
-		r := merge[fi]
-		if r.st.ks != ks {
-			continue
-		}
-		data, err := os.ReadFile(r.st.path)
-		if err != nil {
-			return err
-		}
-		rest := data[:r.st.records]
-		for len(rest) > 0 {
-			_, k, doc, tomb, n, err := decodeSSTRecord(rest)
-			if err != nil {
-				return err
-			}
-			all = append(all, kv{key: k, doc: doc, tomb: tomb})
-			rest = rest[n:]
-		}
-	}
-	// 按键排序（稳定）：同键保持收集顺序（新 → 旧）。
-	sort.SliceStable(all, func(i, j int) bool {
-		return compareBytes(all[i].key, all[j].key) < 0
-	})
-	// 去重：同键保留第一个（新）。
-	dedup := make([]kv, 0, len(all))
-	for i, e := range all {
-		if i > 0 && compareBytes(all[i-1].key, e.key) == 0 {
-			continue
-		}
-		dedup = append(dedup, e)
-	}
-	name := fmt.Sprintf("sst-%d-l%d-%s-%06d.sst", s.gen, li+1, ks.String(), s.sstSeq)
-	s.sstSeq++
-	w, err := newSSTWriterOpt(filepath.Join(s.dir, name), li+1, ks, s.cfg.NoBloom)
-	if err != nil {
-		return err
-	}
-	for _, e := range dedup {
-		if err := w.add(e.key, e.doc, e.tomb); err != nil {
-			w.abort()
-			return err
-		}
-	}
-	st, err := w.finish()
-	if err != nil {
-		w.abort()
-		return err
-	}
-	r, err := openSSTable(st.path, li+1)
-	if err != nil {
-		return err
-	}
-	s.levels[li+1] = append(s.levels[li+1], r)
-	for _, r := range merge {
-		r.file.Close()
-		_ = os.Remove(r.st.path)
-	}
-	s.compactionCount++
-	return nil
-}
-
-// Flush 把所有 memtable 刷盘，返回已持久化的文件清单。
-func (s *lsmStore) Flush() ([]string, error) {
-	if err := s.flushAll(); err != nil {
-		return nil, err
-	}
-	var files []string
-	for li := range s.levels {
-		for _, r := range s.levels[li] {
-			files = append(files, filepath.Base(r.st.path))
-		}
-	}
-	return files, nil
-}
-
-// Recover 从磁盘恢复：按 MANIFEST 给出的文件清单加载 sstable。
-func (s *lsmStore) Recover(files []string) error {
-	for _, name := range files {
-		if !strings.HasPrefix(name, "sst-") || !strings.HasSuffix(name, ".sst") {
-			continue
-		}
-		level := 0
-		// 文件名：sst-<gen>-l<level>-<ks>-<seq>.sst
-		for _, p := range strings.Split(name, "-") {
-			if strings.HasPrefix(p, "l") && len(p) > 1 {
-				if n, err := strconv.Atoi(p[1:]); err == nil {
-					level = n - 1
-				}
-			}
-		}
-		r, err := openSSTable(filepath.Join(s.dir, name), level)
-		if err != nil {
-			return err
-		}
-		for len(s.levels) <= level {
-			s.levels = append(s.levels, nil)
-		}
-		s.levels[level] = append(s.levels[level], r)
-	}
-	return nil
-}
-
-// purgeOldFiles 删除目录里**非本代**的 sstable 文件。
-//
-// 只能在句柄全部释放后调用（换代收尾）：被占用的文件删不掉，
-// 残留的旧代文件会污染下一代。
-func (s *lsmStore) purgeOldFiles() {
-	entries, err := os.ReadDir(s.dir)
-	if err != nil {
-		return
-	}
-	prefix := fmt.Sprintf("sst-%d-", s.gen)
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasPrefix(name, "sst-") || !strings.HasSuffix(name, ".sst") {
-			continue
-		}
-		if strings.HasPrefix(name, prefix) {
-			continue // 本代文件保留
-		}
-		_ = os.Remove(filepath.Join(s.dir, name))
-	}
-}
-
-// Reset 清空后端内存态并切换到新代（gen）。
-func (s *lsmStore) Reset(gen uint64) error {
-	for li := range s.levels {
-		for _, r := range s.levels[li] {
-			_ = r.file.Close()
-		}
-		s.levels[li] = nil
-	}
-	s.gen = gen
-	s.mems = map[Keyspace]*omap{}
-	s.tombs = map[Keyspace]*omap{}
-	s.compactionCount = 0
-	s.sstSeq = 0
-	return nil
-}
-
-// Close 关闭后端。
-func (s *lsmStore) Close() error {
-	for li := range s.levels {
-		for _, r := range s.levels[li] {
-			r.file.Close()
-		}
-	}
-	return nil
-}
-
-// Stats 返回后端状态摘要。
-func (s *lsmStore) Stats() StoreStats {
-	st := StoreStats{
-		Levels:       len(s.levels),
-		Compactions:  s.compactionCount,
-		BloomChecked: s.bloomChecked,
-		BloomSkipped: s.bloomSkipped,
-	}
-	for li := range s.levels {
-		st.Files += len(s.levels[li])
-		for _, r := range s.levels[li] {
-			st.Keys += r.st.entries
-		}
-	}
-	for _, m := range s.mems {
-		st.Keys += m.Len()
-	}
-	st.DiskBytes = dirSize(s.dir)
-	return st
 }
 
 // compareBytes 比较两个字节序切片。
