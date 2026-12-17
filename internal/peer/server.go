@@ -34,6 +34,12 @@ type IAMHandler interface {
 	Revision() uint64
 }
 
+// CatalogHandler 是节点控制面对本地 Catalog 引擎的最小依赖（由 *catalog.Indexed 实现）。
+// 事件以 JSON 传递，避免 peer 控制面直接耦合 catalog 包。
+type CatalogHandler interface {
+	ApplyCatalogEventJSON(ctx context.Context, data []byte) error
+}
+
 // Server 实现 PeerService。
 type Server struct {
 	UnimplementedPeerServiceServer
@@ -45,6 +51,9 @@ type Server struct {
 	// iam 在 IAM 存储初始化后注入；启动早期可能为 nil（RPC 返回 Unavailable）。
 	iamMu sync.RWMutex
 	iam   IAMHandler
+	// catalog 在 Catalog 初始化后注入；未启用 -catalog 时为 nil（RPC 返回 Unavailable）。
+	catalogMu sync.RWMutex
+	catalog   CatalogHandler
 }
 
 // NewServer 创建节点控制面服务：address 为本节点对外地址，drives 为本地盘标识列表。
@@ -74,6 +83,19 @@ func (s *Server) iamHandler() IAMHandler {
 	s.iamMu.RLock()
 	defer s.iamMu.RUnlock()
 	return s.iam
+}
+
+// SetCatalog 注入本地 Catalog 引擎，供对端推送索引事件。
+func (s *Server) SetCatalog(h CatalogHandler) {
+	s.catalogMu.Lock()
+	s.catalog = h
+	s.catalogMu.Unlock()
+}
+
+func (s *Server) catalogHandler() CatalogHandler {
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	return s.catalog
 }
 
 // Info 返回本节点成员信息。
@@ -118,4 +140,17 @@ func (s *Server) ApplyIAM(ctx context.Context, req *IAMRequest) (*IAMResponse, e
 		s.log.Info("[gos3: iam-applied]", "revision", rev)
 	}
 	return &IAMResponse{Changed: changed, Revision: rev}, nil
+}
+
+// ApplyCatalog 把对端推送的索引事件同步写入本地 Catalog。
+// 返回成功前事件已经 fsync 进 WAL；失败则调用方按事务失败处理。
+func (s *Server) ApplyCatalog(ctx context.Context, req *CatalogRequest) (*CatalogResponse, error) {
+	h := s.catalogHandler()
+	if h == nil {
+		return nil, status.Error(codes.Unavailable, "peer: catalog not ready")
+	}
+	if err := h.ApplyCatalogEventJSON(ctx, req.GetEvent()); err != nil {
+		return nil, status.Errorf(codes.Internal, "peer: catalog apply: %v", err)
+	}
+	return &CatalogResponse{}, nil
 }

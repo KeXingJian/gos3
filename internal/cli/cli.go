@@ -17,6 +17,7 @@ import (
 
 	"github.com/kxj/gos3/internal/auth"
 	"github.com/kxj/gos3/internal/catalog"
+	"github.com/kxj/gos3/internal/catalogsync"
 	"github.com/kxj/gos3/internal/cluster"
 	"github.com/kxj/gos3/internal/config"
 	"github.com/kxj/gos3/internal/disk"
@@ -220,6 +221,13 @@ func runServer(args []string) int {
 		defer indexed.Close()
 		st = indexed
 		logger.Info("[gos3: catalog-ready]", "dir", catDir, "docs", indexed.Engine().Status().Docs)
+	}
+	// 分布式模式：把本地 Catalog 挂到节点控制面，并把索引写路径接入跨节点复制。
+	// 写对象后同步推送事件到所有 peer，复制失败按事务失败返回给调用方。
+	if indexed != nil && stack.cl != nil {
+		stack.cl.SetCatalog(indexed)
+		indexed.SetReplicator(catalogsync.New(stack.cl.Peers(), logger))
+		logger.Info("[gos3: catalog-sync-ready]", "peers", len(stack.cl.Peers().States()))
 	}
 
 	// 初始化 IAM 凭据存储，注入 root 用户凭据

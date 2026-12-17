@@ -285,6 +285,14 @@ func (c *Cluster) SetIAM(h peer.IAMHandler) {
 	}
 }
 
+// SetCatalog 把本地 Catalog 挂到节点控制面，使对端可以通过 ApplyCatalog
+// 同步推送索引事件。集群组建完成、Catalog 初始化之后调用。
+func (c *Cluster) SetCatalog(h peer.CatalogHandler) {
+	if c.peerSrv != nil {
+		c.peerSrv.SetCatalog(h)
+	}
+}
+
 // Lockers 返回节点级锁客户端集合（本节点 + 各 peer），供上层组装分布式读写锁。
 // 顺序上第一个元素是本节点，调用方通常直接把它交给 lock.NewDRWMutex。
 func (c *Cluster) Lockers() []lock.NodeLocker {

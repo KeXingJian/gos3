@@ -2,6 +2,8 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"sync"
@@ -37,6 +39,18 @@ type Indexed struct {
 	indexErr atomic.Pointer[error]
 	// indexFailures 累计索引写入失败次数。
 	indexFailures atomic.Uint64
+	// replicator 把本节点产生的索引事件同步复制到集群其他节点（单机模式为 nil）。
+	replMu     sync.RWMutex
+	replicator Replicator
+}
+
+// Replicator 把一条索引事件同步复制到集群其他节点。
+//
+// 在集群模式下，sidecar 元数据通过 writeMetaAll 写到所有节点，因此每个节点
+// 都拥有完整的权威元数据；Catalog 索引也必须同步写到所有节点，否则其他节点
+// 查询会看不到这次变更。复制失败必须作为事务失败返回给调用方。
+type Replicator interface {
+	Replicate(ctx context.Context, ev Event) error
 }
 
 // New 构建 Catalog：创建引擎（含全量重建源）并用 Indexed 包装底层 store。
@@ -105,13 +119,54 @@ func (s *Indexed) reconcileLoop() {
 // 注意：只有 WAL 落盘失败才需要记 dirty —— 那意味着「变更没进 WAL」，
 // 崩溃后会丢。索引 apply 失败（WAL 已落盘）则不算数据不一致，
 // 重启重放会补上，只是当前进程索引暂时缺这条。
-func (s *Indexed) index(ev Event) {
+//
+// 集群模式例外：其他节点的 sidecar 也已经写入，若索引同步失败，其他节点
+// 的索引会与 sidecar 永久分叉（它们的本地 changelog 不含这次变更）。因此
+// 有 replicator 时，索引写入/复制失败必须返回错误，由调用方按事务失败处理。
+func (s *Indexed) index(ctx context.Context, ev Event) error {
+	localErr := s.eng.Append(ev)
+	if localErr != nil {
+		s.indexFailures.Add(1)
+		s.indexErr.Store(&localErr)
+		s.log.Warn("[gos3: catalog-index-failed]", "error", localErr.Error(),
+			"bucket", ev.Doc.Bucket, "key", ev.Doc.Key)
+	}
+	r := s.getReplicator()
+	if r == nil {
+		// 单机模式保持原有语义：对象已落盘，失败只标记 dirty 交给对账。
+		return nil
+	}
+	if localErr != nil {
+		return fmt.Errorf("catalog: index local event: %w", localErr)
+	}
+	if err := r.Replicate(ctx, ev); err != nil {
+		s.indexFailures.Add(1)
+		s.indexErr.Store(&err)
+		s.log.Warn("[gos3: catalog-replicate-failed]", "error", err.Error(),
+			"bucket", ev.Doc.Bucket, "key", ev.Doc.Key)
+		return fmt.Errorf("catalog: replicate event: %w", err)
+	}
+	return nil
+}
+
+// ApplyCatalogEventJSON 接收对端节点推送的索引事件并同步写入本地引擎。
+// 供 peer 控制面（PeerService.ApplyCatalog）调用：返回成功时事件已 fsync 进 WAL。
+func (s *Indexed) ApplyCatalogEventJSON(ctx context.Context, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var ev Event
+	if err := json.Unmarshal(data, &ev); err != nil {
+		return fmt.Errorf("catalog: decode remote event: %w", err)
+	}
 	if err := s.eng.Append(ev); err != nil {
 		s.indexFailures.Add(1)
 		s.indexErr.Store(&err)
-		s.log.Warn("[gos3: catalog-index-failed]", "error", err.Error(),
+		s.log.Warn("[gos3: catalog-remote-apply-failed]", "error", err.Error(),
 			"bucket", ev.Doc.Bucket, "key", ev.Doc.Key)
+		return err
 	}
+	return nil
 }
 
 // Close 停止对账，关闭引擎。
@@ -125,6 +180,19 @@ func (s *Indexed) Close() {
 
 // Engine 返回底层引擎（供查询层/状态接口使用）。
 func (s *Indexed) Engine() *Engine { return s.eng }
+
+// SetReplicator 注入跨节点索引复制器（单机模式不注入，保持 nil）。
+func (s *Indexed) SetReplicator(r Replicator) {
+	s.replMu.Lock()
+	s.replicator = r
+	s.replMu.Unlock()
+}
+
+func (s *Indexed) getReplicator() Replicator {
+	s.replMu.RLock()
+	defer s.replMu.RUnlock()
+	return s.replicator
+}
 
 // Dropped 返回索引写入失败次数（写路径已改为同步，正常情况恒为 0）。
 //
@@ -177,7 +245,9 @@ func (s *Indexed) PutObject(ctx context.Context, bucket, object string, data io.
 	info, err := s.Store.PutObject(ctx, bucket, object, data, size, contentType, userMeta)
 	if err == nil {
 		// 对象已落盘 → 同步建索引（WAL fsync + apply）。
-		s.index(Event{Op: OpPut, Doc: docFromObjectInfo(info, true)})
+		if ierr := s.index(ctx, Event{Op: OpPut, Doc: docFromObjectInfo(info, true)}); ierr != nil {
+			return info, ierr
+		}
 	}
 	return info, err
 }
@@ -185,7 +255,9 @@ func (s *Indexed) PutObject(ctx context.Context, bucket, object string, data io.
 func (s *Indexed) DeleteObject(ctx context.Context, bucket, object, versionID string) (store.DeleteResult, error) {
 	res, err := s.Store.DeleteObject(ctx, bucket, object, versionID)
 	if err == nil {
-		s.indexDelete(bucket, object, res)
+		if ierr := s.indexDelete(ctx, bucket, object, res); ierr != nil {
+			return res, ierr
+		}
 	}
 	return res, err
 }
@@ -201,39 +273,38 @@ func (s *Indexed) DeleteObjects(ctx context.Context, bucket string, objects []st
 			errs[i] = err
 			continue
 		}
-		s.indexDelete(bucket, obj.Object, res)
+		if ierr := s.indexDelete(ctx, bucket, obj.Object, res); ierr != nil {
+			errs[i] = ierr
+		}
 	}
 	return errs
 }
 
 // indexDelete 按底层删除的真实结果同步写入索引。
-func (s *Indexed) indexDelete(bucket, object string, res store.DeleteResult) {
+func (s *Indexed) indexDelete(ctx context.Context, bucket, object string, res store.DeleteResult) error {
 	if res.VersionID == "" {
 		res.VersionID = store.NullVersionID
 	}
 	if res.DeleteMarker {
-		s.index(Event{Op: OpPut, Doc: Doc{
+		return s.index(ctx, Event{Op: OpPut, Doc: Doc{
 			Bucket: bucket, Key: object, VersionID: res.VersionID,
 			DeleteMarker: true, IsLatest: true, ModTime: time.Now().UTC(),
 		}})
-		return
 	}
-	s.index(Event{Op: OpDel, Doc: Doc{Bucket: bucket, Key: object, VersionID: res.VersionID}})
+	return s.index(ctx, Event{Op: OpDel, Doc: Doc{Bucket: bucket, Key: object, VersionID: res.VersionID}})
 }
 
 func (s *Indexed) PutObjectTagging(ctx context.Context, bucket, object, versionID string, tags map[string]string) error {
 	if err := s.Store.PutObjectTagging(ctx, bucket, object, versionID, tags); err != nil {
 		return err
 	}
-	s.indexTagVersion(ctx, bucket, object, versionID)
-	return nil
+	return s.indexTagVersion(ctx, bucket, object, versionID)
 }
 func (s *Indexed) DeleteObjectTagging(ctx context.Context, bucket, object, versionID string) error {
 	if err := s.Store.DeleteObjectTagging(ctx, bucket, object, versionID); err != nil {
 		return err
 	}
-	s.indexTagVersion(ctx, bucket, object, versionID)
-	return nil
+	return s.indexTagVersion(ctx, bucket, object, versionID)
 }
 
 // indexTagVersion 把受影响版本的最新元数据同步写进索引。
@@ -241,20 +312,29 @@ func (s *Indexed) DeleteObjectTagging(ctx context.Context, bucket, object, versi
 // versionID 为空表示「操作的是当前最新版本」：此时按 IsLatest 匹配，
 // 不能先归一化成 "null" —— 版本化桶的最新版本号是随机串而不是 "null"，
 // 归一化后永远匹配不上，标签就再也进不了索引。
-func (s *Indexed) indexTagVersion(ctx context.Context, bucket, object, versionID string) {
-	_ = s.Store.WalkVersions(ctx, bucket, func(v store.VersionInfo) error {
+func (s *Indexed) indexTagVersion(ctx context.Context, bucket, object, versionID string) error {
+	var indexErr error
+	walkErr := s.Store.WalkVersions(ctx, bucket, func(v store.VersionInfo) error {
 		if v.Name == object && (versionID == v.VersionID || versionID == "" && v.IsLatest) {
 			d := docFromObjectInfo(v.ObjectInfo, v.IsLatest)
-			s.index(Event{Op: OpPut, Doc: d})
+			if err := s.index(ctx, Event{Op: OpPut, Doc: d}); err != nil && indexErr == nil {
+				indexErr = err
+			}
 		}
 		return nil
 	})
+	if indexErr != nil {
+		return indexErr
+	}
+	return walkErr
 }
 
 func (s *Indexed) CompleteMultipartUpload(ctx context.Context, bucket, object, uploadID string, parts []store.CompletePart) (store.ObjectInfo, error) {
 	info, err := s.Store.CompleteMultipartUpload(ctx, bucket, object, uploadID, parts)
 	if err == nil {
-		s.index(Event{Op: OpPut, Doc: docFromObjectInfo(info, true)})
+		if ierr := s.index(ctx, Event{Op: OpPut, Doc: docFromObjectInfo(info, true)}); ierr != nil {
+			return info, ierr
+		}
 	}
 	return info, err
 }
