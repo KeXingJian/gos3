@@ -128,6 +128,21 @@ type genPurger interface {
 	purgeOldFiles()
 }
 
+// compactionBackend 由需要后台整理 SSTable 的后端实现（当前仅 LSM）。
+//
+// 调度与执行分离：写路径/flush 只调用 needsCompaction 判定并通过
+// setCompactNotify 唤醒执行器；真正的合并由 compactOnce 在后台执行。
+type compactionBackend interface {
+	// needsCompaction 报告是否存在超阈值的层/键空间（只读判定）。
+	needsCompaction() bool
+	// compactOnce 执行一次合并，返回是否实际做了工作。
+	compactOnce() (bool, error)
+	// files 返回当前后端持久化文件清单（用于刷新 MANIFEST）。
+	files() []string
+	// setCompactNotify 注入调度唤醒回调（后台执行器收到通知后执行合并）。
+	setCompactNotify(func())
+}
+
 // StoreStats 是 kvStore 的状态摘要，供 /catalog/status 与实验指标使用。
 type StoreStats struct {
 	// Keys 是主键键空间的条目数。

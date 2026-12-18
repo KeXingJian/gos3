@@ -455,6 +455,10 @@ type lsmStore struct {
 	bloomChecked    uint64
 	bloomSkipped    uint64
 	sstSeq          int
+
+	// compactNotify 是异步执行器的唤醒回调（由 Engine 注入）。
+	// 为 nil 时表示独立使用后端（测试/bench），调度会退化为同步执行。
+	compactNotify func()
 }
 
 // newLSMStore 创建 LSM 后端。
@@ -517,43 +521,48 @@ func (s *lsmStore) flushKeyspace(k Keyspace) error {
 	if err != nil {
 		return err
 	}
-	// 墓碑与普通键合并成一条有序流。
-	keys := map[string][]byte{}
-	it := m.Seek(nil)
-	for it.Valid() {
-		keys[string(it.Key())] = it.Key()
-		it.Next()
-	}
-	it.Release()
-	it = tb.Seek(nil)
-	for it.Valid() {
-		keys[string(it.Key())] = it.Key()
-		it.Next()
-	}
-	it.Release()
-	sorted := make([][]byte, 0, len(keys))
-	for _, kk := range keys {
-		sorted = append(sorted, kk)
-	}
-	sort.Slice(sorted, func(i, j int) bool { return compareBytes(sorted[i], sorted[j]) < 0 })
-	for _, key := range sorted {
-		if td, isTomb := tb.Get(key); isTomb {
+	// 墓碑与普通键都是有序跳表，直接双指针归并成一条严格递增的流。
+	// 同一个键墓碑优先，避免被同键的普通值覆盖。
+	mi := m.Seek(nil)
+	ti := tb.Seek(nil)
+	defer func() {
+		mi.Release()
+		ti.Release()
+	}()
+	for mi.Valid() || ti.Valid() {
+		cmp := 0
+		switch {
+		case !mi.Valid():
+			cmp = 1
+		case !ti.Valid():
+			cmp = -1
+		default:
+			cmp = compareBytes(mi.Key(), ti.Key())
+		}
+		switch {
+		case cmp > 0:
 			// 墓碑：带上 Seq，便于与更旧的值比较。
 			// 墓碑的 Doc 内容为空，但它必须仍然是一个**可解码的完整 Doc**，
 			// 否则记录长度与内容对不上，解码时会报 "doc truncated"。
-			if err := w.add(key, td, true); err != nil {
+			if err := w.add(ti.Key(), ti.Doc(), true); err != nil {
 				w.abort()
 				return err
 			}
-			continue
-		}
-		d, ok := m.Get(key)
-		if !ok {
-			continue
-		}
-		if err := w.add(key, d, false); err != nil {
-			w.abort()
-			return err
+			ti.Next()
+		case cmp < 0:
+			if err := w.add(mi.Key(), mi.Doc(), false); err != nil {
+				w.abort()
+				return err
+			}
+			mi.Next()
+		default:
+			// 同一个键：墓碑优先，两条一起前进。
+			if err := w.add(ti.Key(), ti.Doc(), true); err != nil {
+				w.abort()
+				return err
+			}
+			mi.Next()
+			ti.Next()
 		}
 	}
 	st, err := w.finish()
@@ -568,7 +577,7 @@ func (s *lsmStore) flushKeyspace(k Keyspace) error {
 	s.levels[0] = append(s.levels[0], r)
 	s.mems[k] = newOmap()
 	s.tombs[k] = newOmap()
-	return s.maybeCompact()
+	return s.scheduleCompaction()
 }
 
 // flushAll 把所有键空间的 memtable 刷盘。
@@ -586,41 +595,105 @@ func (s *lsmStore) flushAll() error {
 	return nil
 }
 
-// maybeCompact 在层文件数超阈值时向下一层合并。
-func (s *lsmStore) maybeCompact() error {
-	for li := 0; li < len(lsmLevelSizes)-1; li++ {
-		if len(s.levels[li]) <= lsmLevelSizes[li] {
+// needsCompaction 检查是否有「层 × 键空间」的 SSTable 数超过阈值。
+//
+// 只做判定、不修改状态；与 compactOnce 共同构成「调度判定 / 执行」的分离。
+// 注意必须按键空间分别计数：不同键空间共用一个层，若只看层文件总数，
+// 多个键空间各自未超阈值时会被误判为需要合并，合并却无事可做。
+func (s *lsmStore) needsCompaction() bool {
+	for li := 0; li < len(lsmLevelSizes)-1 && li < len(s.levels); li++ {
+		limit := lsmLevelSizes[li]
+		if len(s.levels[li]) <= limit {
 			continue
 		}
-		if err := s.compactLevel(li); err != nil {
+		counts := map[Keyspace]int{}
+		for _, r := range s.levels[li] {
+			counts[r.st.ks]++
+			if counts[r.st.ks] > limit {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// compactOnce 执行一次合并：找到第一组超阈值的（层，键空间），
+// 把该键空间多出的文件合并到下一层。返回是否实际执行了合并。
+//
+// 合并语义与真实 LSM 一致：同键取**较新**的一份（层号小的优先），
+// 因此合并不会丢数据；被合并的旧文件删除。
+func (s *lsmStore) compactOnce() (bool, error) {
+	for li := 0; li < len(lsmLevelSizes)-1 && li < len(s.levels); li++ {
+		limit := lsmLevelSizes[li]
+		if len(s.levels[li]) <= limit {
+			continue
+		}
+		counts := map[Keyspace]int{}
+		for _, r := range s.levels[li] {
+			counts[r.st.ks]++
+		}
+		// 只合并**同一键空间**的文件。
+		//
+		// 不同键空间的文件混在一个层里（每个键空间各自刷盘，落到同一层），
+		// 若按层的前 N 个文件合并，会把别的键空间的文件一起搬走 ——
+		// 那些文件的数据会丢失（被跳过后仍被删除）。
+		//
+		// 因此这里按键空间分组，每个键空间各自合并。
+		for _, ks := range s.keyspacesInLevel(li) {
+			if counts[ks] <= limit {
+				continue
+			}
+			if err := s.compactLevelKS(li, ks); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// drainCompaction 连续执行合并，直到所有层都回到阈值内。
+func (s *lsmStore) drainCompaction() error {
+	for s.needsCompaction() {
+		did, err := s.compactOnce()
+		if err != nil {
 			return err
+		}
+		if !did {
+			return nil
 		}
 	}
 	return nil
 }
 
-// compactLevel 把第 li 层超出阈值的文件合并到第 li+1 层。
+// scheduleCompaction 是 compaction 的调度入口：只检查阈值并投递请求。
 //
-// 合并语义与真实 LSM 一致：同键取**较新**的一份（层号小的优先），
-// 因此合并不会丢数据；被合并的旧文件删除。
-func (s *lsmStore) compactLevel(li int) error {
-	excess := len(s.levels[li]) - lsmLevelSizes[li]
-	if excess <= 0 {
+// 有异步执行器（Engine 的 compactLoop）时只发信号后立即返回，真正合并
+// 在后台线程拿锁执行；独立使用后端（测试/bench）没有执行器时退化为同步
+// 执行，保持既有调用语义。
+func (s *lsmStore) scheduleCompaction() error {
+	if !s.needsCompaction() {
 		return nil
 	}
-	// 只合并**同一键空间**的文件。
-	//
-	// 不同键空间的文件混在一个层里（每个键空间各自刷盘，落到同一层），
-	// 若按层的前 N 个文件合并，会把别的键空间的文件一起搬走 ——
-	// 那些文件的数据会丢失（被跳过后仍被删除）。
-	//
-	// 因此这里按键空间分组，每个键空间各自合并。
-	for _, ks := range s.keyspacesInLevel(li) {
-		if err := s.compactLevelKS(li, ks); err != nil {
-			return err
+	if s.compactNotify != nil {
+		s.compactNotify()
+		return nil
+	}
+	return s.drainCompaction()
+}
+
+// setCompactNotify 注入异步执行器的唤醒回调。
+func (s *lsmStore) setCompactNotify(fn func()) { s.compactNotify = fn }
+
+// files 返回当前各层 SSTable 的相对文件名清单。
+func (s *lsmStore) files() []string {
+	var files []string
+	for li := range s.levels {
+		for _, r := range s.levels[li] {
+			files = append(files, filepath.Base(r.st.path))
 		}
 	}
-	return nil
+	return files
 }
 
 // keyspacesInLevel 返回某层里出现的所有键空间。
@@ -740,13 +813,7 @@ func (s *lsmStore) Flush() ([]string, error) {
 	if err := s.flushAll(); err != nil {
 		return nil, err
 	}
-	var files []string
-	for li := range s.levels {
-		for _, r := range s.levels[li] {
-			files = append(files, filepath.Base(r.st.path))
-		}
-	}
-	return files, nil
+	return s.files(), nil
 }
 
 // Recover 从磁盘恢复：按 MANIFEST 给出的文件清单加载 sstable。

@@ -114,6 +114,12 @@ type Engine struct {
 	syncDone  chan struct{}
 	syncEvery time.Duration
 
+	// compaction 调度与执行分离：写路径/flush 只在阈值触发时向 compactCh
+	// 投递非阻塞信号；compactLoop 在后台拿锁执行 compactOnce。
+	compactCh   chan struct{}
+	stopCompact chan struct{}
+	compactDone chan struct{}
+
 	// 索引状态与 WAL 顺序一致（恢复重放才能得到相同结果）。
 	applyQ    chan Event
 	applyStop chan struct{}
@@ -153,12 +159,17 @@ func NewEngine(cfg Config, rebuild RebuildFunc) (*Engine, error) {
 		applyQ:    make(chan Event, applyQueueSize),
 		applyStop: make(chan struct{}),
 		applyDone: make(chan struct{}),
+
+		compactCh:   make(chan struct{}, 1),
+		stopCompact: make(chan struct{}),
+		compactDone: make(chan struct{}),
 	}
 	if err := e.recover(); err != nil {
 		return nil, err
 	}
 	go e.syncLoop()
 	go e.applyLoop()
+	go e.compactLoop()
 	return e, nil
 }
 
@@ -221,6 +232,73 @@ func (e *Engine) syncLoop() {
 		case <-e.stopSync:
 			return
 		}
+	}
+}
+
+// compactCheckInterval 是后台主动检查 compaction 的兜底周期。
+// 主路径由写路径/flush 的事件信号驱动，定时器只用于兜底（例如恢复后
+// 已存在超阈值的层、或信号被合并后仍有残留工作）。
+const compactCheckInterval = 30 * time.Second
+
+// compactLoop 是 compaction 的后台执行器：只负责消费调度信号/定时检查，
+// 真正合并前通过 e.mu 与读写路径串行化。
+func (e *Engine) compactLoop() {
+	defer close(e.compactDone)
+	t := time.NewTicker(compactCheckInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-e.compactCh:
+			e.runCompaction()
+		case <-t.C:
+			e.runCompaction()
+		case <-e.stopCompact:
+			return
+		}
+	}
+}
+
+// wireCompaction 把异步执行器的唤醒回调注入后端。
+// 回调只做非阻塞信号投递，可以在持有 e.mu 的写路径中安全调用。
+func (e *Engine) wireCompaction(st kvStore) {
+	cb, ok := st.(compactionBackend)
+	if !ok {
+		return
+	}
+	cb.setCompactNotify(func() {
+		select {
+		case e.compactCh <- struct{}{}:
+		default:
+		}
+	})
+}
+
+// runCompaction 在写锁内执行后端合并，并刷新 MANIFEST 中的文件清单。
+func (e *Engine) runCompaction() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cb, ok := e.store.(compactionBackend)
+	if !ok || !cb.needsCompaction() {
+		return
+	}
+	compacted := false
+	for cb.needsCompaction() {
+		did, err := cb.compactOnce()
+		if err != nil {
+			e.log.Warn("catalog: compaction failed", "err", err)
+			return
+		}
+		if !did {
+			break
+		}
+		compacted = true
+	}
+	if !compacted {
+		return
+	}
+	e.files = cb.files()
+	if err := e.writeManifestLocked(); err != nil {
+		e.log.Warn("catalog: write manifest after compaction", "err", err)
 	}
 }
 
@@ -334,6 +412,7 @@ func (e *Engine) initStoreGen(gen uint64) error {
 	}
 	e.store = st
 	e.ix = newMemoryIndex(st, e.cfg.Index)
+	e.wireCompaction(st)
 	return nil
 }
 
@@ -381,6 +460,7 @@ func (e *Engine) fullRebuild() error {
 	if err != nil {
 		return err
 	}
+	e.wireCompaction(st)
 
 	if err := st.Reset(newGen); err != nil {
 		return err
@@ -610,6 +690,10 @@ func (e *Engine) Close() error {
 	// 保证关闭时索引状态是完整的（且 WAL 与索引一致）。
 	close(e.applyStop)
 	<-e.applyDone
+	// 停后台 compaction：等它释放锁并退出后再关闭后端，
+	// 避免后台线程在 store.Close 之后还操作 SSTable。
+	close(e.stopCompact)
+	<-e.compactDone
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.store != nil {
