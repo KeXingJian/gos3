@@ -4,7 +4,7 @@
 # 相比原脚本修掉的「合理性」缺陷：
 #   1) 固定顺序 lsm->btree：引擎效应与顺序/热缓存效应完全混淆。改为 ABBA 交替。
 #   2) 只跑一轮（n=1，无统计意义）：默认 ROUNDS=4（lsm,btree,btree,lsm），可调。
-#   3) down 不清卷：第二轮带着上一轮约 6.8 万条 docs 起跑。每轮先删本引擎数据卷。
+#   3) 默认保留数据卷，重复压测在同一数据上叠加（CLEAN_DATA=1 可显式冷启动清空）。
 #   4) 没有结果落盘：每轮日志 + 统计报告写到 bench-results/<timestamp>/。
 #   5) 慢路径从不触发：-catalog-snap-docs 默认 20000，使快照轮转真正跑到。
 #   6) 负载覆盖窄：默认追加 delete，查询按 qtype 拆分并含 pointget / negative。
@@ -107,7 +107,13 @@ ensure_dashboard() {
 # 靠 round tag 区分轮次）。
 reset_engine_volume() {
   local engine="$1"
-  docker volume rm -f "gos3-bench_bench-${engine}-data" >/dev/null 2>&1 || true
+  # 默认保留旧数据：重复压测在同一数据目录上叠加，观察海量数据下的服务表现。
+  # 需要冷启动时才显式传 CLEAN_DATA=1。
+  if [[ "${CLEAN_DATA:-0}" != "1" ]]; then
+    return 0
+  fi
+  docker compose -f "$COMPOSE_FILE" --profile "$engine" rm -sf "gos3-${engine}" "bench-${engine}" >/dev/null 2>&1 || true
+  rm -rf ".bench-${engine}-data" 2>/dev/null || true
 }
 
 run_round() {
@@ -116,6 +122,15 @@ run_round() {
   local server="gos3-${engine}"
   local bench="bench-${engine}"
   local log="$OUT_DIR/round-${idx}-${engine}.log"
+  # 每轮一个命名空间，但同轮次序号的两引擎共用前缀，便于两边数据规模/键集对齐；
+  # RUN_ID 每次脚本不同 → 重复执行脚本会不断叠加新对象而不是覆盖旧对象。
+  local occ key_prefix
+  if [[ "$engine" == "lsm" ]]; then
+    LSM_SEQ=$((${LSM_SEQ:-0} + 1)); occ=$LSM_SEQ
+  else
+    BTREE_SEQ=$((${BTREE_SEQ:-0} + 1)); occ=$BTREE_SEQ
+  fi
+  key_prefix="${RUN_ID}-b${occ}"
 
   echo
   echo "== round ${idx} / engine=${engine} / round-tag=${round} ==" | tee -a "$log"
@@ -138,6 +153,7 @@ run_round() {
   BENCH_DURATION="$BENCH_DURATION" \
   BENCH_PHASE="$BENCH_PHASE" \
   BENCH_SEED="$BENCH_SEED" \
+  BENCH_KEY_PREFIX="$key_prefix" \
     docker compose -f "$COMPOSE_FILE" --profile "$engine" run --rm -T "$bench" 2>&1 | tee -a "$log"
   rc=${PIPESTATUS[0]}
   set -e

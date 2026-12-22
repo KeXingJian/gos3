@@ -144,7 +144,7 @@ func observe(tags map[string]string, d time.Duration, ok bool) {
 
 // ---- 阶段 ----
 
-func runSeed(c *benchClient, bucket string, count, concurrency, minSize, maxSize int, seed uint64) {
+func runSeed(c *benchClient, bucket string, count, concurrency, minSize, maxSize int, seed uint64, keyPrefix string) {
 	c.createBucket(bucket)
 	payload := make([]byte, maxSize)
 	fillPayload(payload, 42)
@@ -160,7 +160,7 @@ func runSeed(c *benchClient, bucket string, count, concurrency, minSize, maxSize
 				if n > int64(count) {
 					return
 				}
-				key := seedKey(seed, n)
+				key := seedKey(seed, n, keyPrefix)
 				// size 由 (seed, n) 单独派生，worker 抢到哪个 n 不影响其大小。
 				size := randInt(objectRand(seed, n), minSize, maxSize)
 				ct := contentTypeSet[n%int64(len(contentTypeSet))]
@@ -181,7 +181,7 @@ func runSeed(c *benchClient, bucket string, count, concurrency, minSize, maxSize
 	fmt.Printf("seed: %d objects uploaded\n", count)
 }
 
-func runPut(c *benchClient, bucket string, d time.Duration, concurrency, minSize, maxSize int, seed uint64) {
+func runPut(c *benchClient, bucket string, d time.Duration, concurrency, minSize, maxSize int, seed uint64, keyPrefix string) {
 	payload := make([]byte, maxSize)
 	fillPayload(payload, 1)
 
@@ -198,7 +198,11 @@ func runPut(c *benchClient, bucket string, d time.Duration, concurrency, minSize
 			for time.Now().Before(deadline) {
 				seq++
 				// 随机前缀 + put 键：避免所有 put 键按写入序聚集在主键尾部。
-				key := fmt.Sprintf("%08x-put-%d-%d", r.Uint64N(1<<32), worker, seq)
+				pref := r.Uint64N(1 << 32)
+				key := fmt.Sprintf("%08x-put-%d-%d", pref, worker, seq)
+				if keyPrefix != "" {
+					key = fmt.Sprintf("%08x-%s-put-%d-%d", pref, keyPrefix, worker, seq)
+				}
 				size := randInt(r, minSize, maxSize)
 				ct := contentTypeSet[r.IntN(len(contentTypeSet))]
 				meta := map[string]string{"owner": fmt.Sprintf("user%d", r.IntN(10))}
@@ -228,7 +232,7 @@ func runPut(c *benchClient, bucket string, d time.Duration, concurrency, minSize
 // 前缀 / SQL 混进一个 op=query 里，五类查询成本差一个数量级，混在一起既看不出
 // 差异来自哪里，也给不出可解释的分位数。这里逐类分开，且补了两类对「有序结构」
 // 最敏感的负载：pointget（主键定位 + 顺扫）与 negative（命中为空的负查询）。
-func runQuery(c *benchClient, bucket string, d time.Duration, concurrency int, seed uint64) {
+func runQuery(c *benchClient, bucket string, d time.Duration, concurrency int, seed uint64, keyPrefix string) {
 	var ops, errors atomic.Int64
 	deadline := time.Now().Add(d)
 	var wg sync.WaitGroup
@@ -259,12 +263,12 @@ func runQuery(c *benchClient, bucket string, d time.Duration, concurrency int, s
 					code, _, err = c.search(bucket, q)
 				case 3: // 前缀（bucket 主键扫描）：取随机键的前 2 位十六进制前缀
 					qtype = "prefix"
-					pk := seedKey(seed, int64(r.IntN(seedObjects)))
+					pk := seedKey(seed, int64(r.IntN(seedObjects)), keyPrefix)
 					q := url.Values{"prefix": {pk[:2]}, "limit": {"100"}}
 					code, _, err = c.search(bucket, q)
 				case 4: // 点查：主键等值，有序结构的最理想场景
 					qtype = "pointget"
-					key := seedKey(seed, int64(r.IntN(seedObjects)))
+					key := seedKey(seed, int64(r.IntN(seedObjects)), keyPrefix)
 					q := url.Values{"key": {key}, "limit": {"10"}}
 					code, _, err = c.search(bucket, q)
 				case 5: // 负查询：命中必然为空，考察 Seek 定位与索引早停
@@ -295,7 +299,7 @@ func runQuery(c *benchClient, bucket string, d time.Duration, concurrency int, s
 // runDelete 并发删除已 seed 的对象（每轮独立 key 空间，避免误删查询阶段的数据）。
 // 删除是两套有序结构差异最大的操作（摘主键 + 摘 4 个二级索引 + promoteLatest 范围扫），
 // 改造前的实验完全没有覆盖。
-func runDelete(c *benchClient, bucket string, d time.Duration, concurrency, count int, seed uint64) {
+func runDelete(c *benchClient, bucket string, d time.Duration, concurrency, count int, seed uint64, keyPrefix string) {
 	var ops, errors atomic.Int64
 	var keySeq atomic.Int64
 	deadline := time.Now().Add(d)
@@ -309,7 +313,7 @@ func runDelete(c *benchClient, bucket string, d time.Duration, concurrency, coun
 				if n > int64(count) {
 					return
 				}
-				key := seedKey(seed, n)
+				key := seedKey(seed, n, keyPrefix)
 				start := time.Now()
 				code, err := c.deleteObject(bucket, key)
 				tags := map[string]string{"op": "delete"}
@@ -342,9 +346,13 @@ func objectRand(seed uint64, n int64) *rand.Rand {
 
 // seedKey 生成带确定性随机前缀的对象键：前缀打乱主键序，
 // 避免按 obj-00000001 顺序写入时主键完全顺序追加、掩盖 B+ 树页分裂差异。
-func seedKey(seed uint64, n int64) string {
+// keyPrefix 用于把不同轮次/不同压测批次隔离开，使重复测试可以在同一数据卷上叠加数据。
+func seedKey(seed uint64, n int64, keyPrefix string) string {
 	prefix := objectRand(seed, n).Uint64N(1 << 32)
-	return fmt.Sprintf("%08x-obj-%08d", prefix, n)
+	if keyPrefix == "" {
+		return fmt.Sprintf("%08x-obj-%08d", prefix, n)
+	}
+	return fmt.Sprintf("%08x-%s-obj-%08d", prefix, keyPrefix, n)
 }
 
 func randInt(r *rand.Rand, lo, hi int) int {
@@ -397,7 +405,15 @@ func main() {
 	maxSize := flag.Int("max-size", 65536, "max object bytes")
 	round := flag.String("round", "", "round label for metrics (e.g. r1)")
 	seed := flag.Uint64("seed", 1, "fixed workload seed (same across engines for identical IO pressure)")
+	keyPrefixFlag := flag.String("key-prefix", "", "key namespace prefix for accumulating datasets across repeated runs (empty = unique per run)")
 	flag.Parse()
+
+	keyPrefix := *keyPrefixFlag
+	if keyPrefix == "" {
+		// 未显式指定时每进程生成唯一命名空间，重复压测默认不会覆盖旧数据。
+		keyPrefix = fmt.Sprintf("run-%x", time.Now().UnixNano())
+	}
+	fmt.Printf("key-prefix=%s seed=%d\n", keyPrefix, *seed)
 
 	seedObjects = *count
 
@@ -416,16 +432,16 @@ func main() {
 
 	phases := parsePhases(*phase)
 	if phases["seed"] {
-		runSeed(c, *bucket, *count, *concurrency, *minSize, *maxSize, *seed)
+		runSeed(c, *bucket, *count, *concurrency, *minSize, *maxSize, *seed, keyPrefix)
 	}
 	if phases["put"] {
-		runPut(c, *bucket, *duration, *concurrency, *minSize, *maxSize, *seed)
+		runPut(c, *bucket, *duration, *concurrency, *minSize, *maxSize, *seed, keyPrefix)
 	}
 	if phases["query"] {
-		runQuery(c, *bucket, *duration, *concurrency, *seed)
+		runQuery(c, *bucket, *duration, *concurrency, *seed, keyPrefix)
 	}
 	if phases["delete"] {
-		runDelete(c, *bucket, *duration, *concurrency, *count, *seed)
+		runDelete(c, *bucket, *duration, *concurrency, *count, *seed, keyPrefix)
 	}
 
 	if flusher != nil {

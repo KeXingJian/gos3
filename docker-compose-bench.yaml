@@ -190,6 +190,8 @@ services:
       - "${BENCH_MAX_SIZE:-65536}"
       - -seed
       - "${BENCH_SEED:-1}"
+      - -key-prefix
+      - "${BENCH_KEY_PREFIX:-}"
       - -phase
       - "${BENCH_PHASE:-seed,put,query}"
     depends_on:
@@ -232,6 +234,8 @@ services:
       - "${BENCH_MAX_SIZE:-65536}"
       - -seed
       - "${BENCH_SEED:-1}"
+      - -key-prefix
+      - "${BENCH_KEY_PREFIX:-}"
       - -phase
       - "${BENCH_PHASE:-seed,put,query}"
     depends_on:

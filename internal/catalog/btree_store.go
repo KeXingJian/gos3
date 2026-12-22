@@ -2,11 +2,13 @@ package catalog
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -351,6 +353,8 @@ type btreeStore struct {
 	// pdir 是页目录：每项记录一页的首键与页号，按首键升序。
 	// 目录常驻内存（真实数据库的「索引页」角色）。
 	pdir     []btreeDirEntry
+	pagePos  map[uint32]int
+	counts   map[Keyspace]int
 	checkpts uint64
 	pending  int
 }
@@ -373,7 +377,8 @@ func newBTreeStore(cfg Config) (kvStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &btreeStore{dir: cfg.Dir, cfg: cfg, gen: cfg.Gen, pager: pager}
+	s := &btreeStore{dir: cfg.Dir, cfg: cfg, gen: cfg.Gen, pager: pager,
+		pagePos: map[uint32]int{}, counts: map[Keyspace]int{}}
 	return s, nil
 }
 
@@ -444,6 +449,7 @@ func (h *btreeKS) Upsert(key []byte, doc *Doc) (*Doc, bool) {
 		pg := s.pager.alloc()
 		pg.leaf = true
 		s.pdir = append(s.pdir, btreeDirEntry{first: append([]byte(nil), ik...), page: pg.num})
+		s.pagePos[pg.num] = 0
 	}
 	pg, pos, err := s.locatePage(ik)
 	if err != nil || pg == nil {
@@ -467,6 +473,7 @@ func (h *btreeKS) Upsert(key []byte, doc *Doc) (*Doc, bool) {
 	pg.bytes += 6 + len(ik) + len(encodeDoc(doc))
 	pg.dirty = true
 	s.pending++
+	s.counts[h.ks]++
 	// 页目录里该页的首键必须与页内实际首键一致 ——
 	// 插入的键可能比页原来的首键更小（乱序写入），
 	// 不更新就会让目录失序，后续定位落错页。
@@ -577,6 +584,15 @@ func (s *btreeStore) insertDir(boundary []byte, page uint32) {
 	sort.SliceStable(s.pdir, func(i, j int) bool {
 		return compareBytes(s.pdir[i].first, s.pdir[j].first) < 0
 	})
+	s.reindexPages()
+}
+
+// reindexPages 重建「页号 → 页目录下标」映射，使 nextPage 为 O(1)。
+func (s *btreeStore) reindexPages() {
+	s.pagePos = make(map[uint32]int, len(s.pdir))
+	for i, e := range s.pdir {
+		s.pagePos[e.page] = i
+	}
 }
 
 // rebuildDir 按各页的**实际首键**重建页目录并排序。
@@ -597,6 +613,7 @@ func (s *btreeStore) rebuildDir() {
 		return compareBytes(entries[i].first, entries[j].first) < 0
 	})
 	s.pdir = entries
+	s.reindexPages()
 }
 
 // splitPoint 返回分裂下标：按**字节数的一半**切分，
@@ -660,19 +677,15 @@ func (h *btreeKS) Delete(key []byte) (*Doc, bool) {
 	pg.values = append(pg.values[:pos], pg.values[pos+1:]...)
 	pg.dirty = true
 	s.pending++
+	if s.counts[h.ks] > 0 {
+		s.counts[h.ks]--
+	}
 	return old, true
 }
 
-// Len 返回该键空间的条目数。
+// Len 返回该键空间的条目数（O(1)：计数随写入维护并持久化到 checkpoint）。
 func (h *btreeKS) Len() int {
-	n := 0
-	it := h.Seek(nil)
-	for it.Valid() {
-		n++
-		it.Next()
-	}
-	it.Release()
-	return n
+	return h.store.counts[h.ks]
 }
 
 // Seek 返回第一个 >= start 的迭代器。
@@ -760,15 +773,14 @@ func (it *btreeIter) Release() { it.done = true; it.pg = nil }
 
 // nextPage 返回页链上 num 的下一页（不存在则返回 nil）。
 func (s *btreeStore) nextPage(num uint32) (*btreePage, error) {
-	for i, e := range s.pdir {
-		if e.page == num {
-			if i+1 >= len(s.pdir) {
-				return nil, nil
-			}
-			return s.pager.get(s.pdir[i+1].page)
-		}
+	i, ok := s.pagePos[num]
+	if !ok {
+		return nil, nil
 	}
-	return nil, nil
+	if i+1 >= len(s.pdir) {
+		return nil, nil
+	}
+	return s.pager.get(s.pdir[i+1].page)
 }
 
 // Flush 刷脏页并做 checkpoint，返回已持久化的文件清单。
@@ -781,6 +793,10 @@ func (s *btreeStore) Flush() ([]string, error) {
 	fmt.Fprintf(&b, "gen=%d\n", s.gen)
 	for _, e := range s.pdir {
 		fmt.Fprintf(&b, "page=%d first=%x\n", e.page, e.first)
+	}
+	// 持久化各键空间计数，避免启动时靠全量扫描页链计算 Len。
+	for ks := Keyspace(0); ks < numKeyspaces; ks++ {
+		fmt.Fprintf(&b, "count=%d=%d\n", ks, s.counts[ks])
 	}
 	path := filepath.Join(s.dir, "btree.checkpoint")
 	tmp := path + ".tmp"
@@ -814,7 +830,23 @@ func (s *btreeStore) Recover(files []string) error {
 		return err
 	}
 	s.pdir = nil
+	counts := map[Keyspace]int{}
+	hasCounts := false
 	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "count=") {
+			parts := strings.SplitN(strings.TrimPrefix(line, "count="), "=", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			ks, err1 := strconv.Atoi(parts[0])
+			n, err2 := strconv.Atoi(parts[1])
+			if err1 == nil && err2 == nil {
+				counts[Keyspace(ks)] = n
+				hasCounts = true
+			}
+			continue
+		}
 		if !strings.HasPrefix(line, "page=") {
 			continue
 		}
@@ -823,34 +855,39 @@ func (s *btreeStore) Recover(files []string) error {
 		if sp < 0 {
 			continue
 		}
-		var page uint32
-		if _, err := fmt.Sscanf(rest[:sp], "%d", &page); err != nil {
-			continue
-		}
-		first, err := decodeHex(rest[sp+len(" first="):])
+		p, err := strconv.ParseUint(rest[:sp], 10, 32)
 		if err != nil {
 			continue
 		}
-		s.pdir = append(s.pdir, btreeDirEntry{first: first, page: page})
+		first, err := hex.DecodeString(strings.TrimSpace(rest[sp+len(" first="):]))
+		if err != nil {
+			continue
+		}
+		s.pdir = append(s.pdir, btreeDirEntry{first: first, page: uint32(p)})
 	}
 	sort.SliceStable(s.pdir, func(i, j int) bool {
 		return compareBytes(s.pdir[i].first, s.pdir[j].first) < 0
 	})
-	return nil
-}
-
-// decodeHex 解析十六进制字符串。
-func decodeHex(s string) ([]byte, error) {
-	s = strings.TrimSpace(s)
-	out := make([]byte, 0, len(s)/2)
-	for i := 0; i+1 < len(s); i += 2 {
-		var v int
-		if _, err := fmt.Sscanf(s[i:i+2], "%02x", &v); err != nil {
-			return nil, err
-		}
-		out = append(out, byte(v))
+	s.pagePos = make(map[uint32]int, len(s.pdir))
+	for i, e := range s.pdir {
+		s.pagePos[e.page] = i
 	}
-	return out, nil
+	// 旧版 checkpoint 没有 count 行：启动时一次性统计各键空间条目数并缓存。
+	if !hasCounts {
+		for _, e := range s.pdir {
+			pg, err := s.pager.get(e.page)
+			if err != nil || pg == nil {
+				continue
+			}
+			for _, k := range pg.keys {
+				if len(k) > 0 {
+					counts[Keyspace(k[0])]++
+				}
+			}
+		}
+	}
+	s.counts = counts
+	return nil
 }
 
 // Reset 清空后端并切换到新代。
@@ -866,6 +903,8 @@ func (s *btreeStore) Reset(gen uint64) error {
 	}
 	s.pager = pager
 	s.pdir = nil
+	s.pagePos = map[uint32]int{}
+	s.counts = map[Keyspace]int{}
 	s.gen = gen
 	s.pending = 0
 	return nil

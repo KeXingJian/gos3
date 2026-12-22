@@ -321,18 +321,33 @@ func decodeSSTIndex(data []byte) ([]sstBlock, error) {
 }
 
 // openSSTable 打开一个 sstable，解析 footer、块索引与布隆过滤器。
+//
+// 启动恢复只按需读取 footer / index / bloom 和最后一个数据块，
+// 不再 os.ReadFile 整文件 + 全量扫描记录求 maxKey：海量数据下后者会让
+// 每次重启的耗时与索引总字节数线性增长。
 func openSSTable(path string, level int) (*sstReader, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	const footerLen = 4 + 8 + 1 + 8 + 8 + 8 + 8 + 4
-	if len(data) < footerLen {
-		return nil, fmt.Errorf("catalog: sstable %s too short", path)
+	fail := func(err error) (*sstReader, error) {
+		f.Close()
+		return nil, err
 	}
-	foot := data[len(data)-footerLen:]
+	info, err := f.Stat()
+	if err != nil {
+		return fail(err)
+	}
+	const footerLen = 4 + 8 + 1 + 8 + 8 + 8 + 8 + 4
+	if info.Size() < footerLen {
+		return fail(fmt.Errorf("catalog: sstable %s too short", path))
+	}
+	var foot [footerLen]byte
+	if _, err := f.ReadAt(foot[:], info.Size()-footerLen); err != nil {
+		return fail(err)
+	}
 	if !bytes.Equal(foot[0:4], sstMagic) {
-		return nil, fmt.Errorf("catalog: sstable %s magic mismatch", path)
+		return fail(fmt.Errorf("catalog: sstable %s magic mismatch", path))
 	}
 	entries := int(binary.LittleEndian.Uint64(foot[4:12]))
 	ks := Keyspace(foot[12])
@@ -340,27 +355,29 @@ func openSSTable(path string, level int) (*sstReader, error) {
 	bloomLen := int64(binary.LittleEndian.Uint64(foot[21:29]))
 	indexOff := int64(binary.LittleEndian.Uint64(foot[29:37]))
 	indexLen := int64(binary.LittleEndian.Uint64(foot[37:45]))
-	wantCRC := binary.LittleEndian.Uint32(foot[45:49])
-	records := data[:len(data)-footerLen]
-
-	if crc32.Checksum(records[:bloomOff], castagnoli) != wantCRC {
-		return nil, fmt.Errorf("catalog: sstable %s crc mismatch", path)
+	recordsLen := info.Size() - footerLen
+	if bloomOff < 0 || bloomLen < 0 || indexOff < 0 || indexLen < 0 ||
+		bloomOff > recordsLen || indexOff > recordsLen ||
+		bloomLen > recordsLen-bloomOff || indexLen > recordsLen-indexOff {
+		return fail(fmt.Errorf("catalog: sstable %s sections out of range", path))
 	}
-	if indexOff+indexLen > int64(len(records)) {
-		return nil, fmt.Errorf("catalog: sstable %s index out of range", path)
+	indexBuf := make([]byte, indexLen)
+	if _, err := f.ReadAt(indexBuf, indexOff); err != nil {
+		return fail(err)
 	}
-	blocks, err := decodeSSTIndex(records[indexOff : indexOff+indexLen])
+	blocks, err := decodeSSTIndex(indexBuf)
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
 	var bf *bloomFilter
 	if bloomLen > 0 {
-		if bloomOff+bloomLen > int64(len(records)) {
-			return nil, fmt.Errorf("catalog: sstable %s bloom section out of range", path)
+		bloomBuf := make([]byte, bloomLen)
+		if _, err := f.ReadAt(bloomBuf, bloomOff); err != nil {
+			return fail(err)
 		}
-		bf, err = deserializeBloomFilter(records[bloomOff : bloomOff+bloomLen])
+		bf, err = deserializeBloomFilter(bloomBuf)
 		if err != nil {
-			return nil, err
+			return fail(err)
 		}
 	}
 	st := &sstable{path: path, level: level, ks: ks, entries: entries, blocks: blocks,
@@ -370,31 +387,53 @@ func openSSTable(path string, level int) (*sstReader, error) {
 		records: bloomOff}
 	if len(blocks) > 0 {
 		st.minKey = append([]byte(nil), blocks[0].firstKey...)
-	}
-	// maxKey 必须**拷贝**出来：lastKeyOfRecords 返回的是文件数据的切片别名，
-	// 直接挂上去会让整个文件（可能几十 MB）常驻内存 —— 恢复时打开 N 个文件，
-	// 内存就会等于整个索引的体积，而不是「块索引 + 布隆过滤器」那么点。
-	st.maxKey = append([]byte(nil), lastKeyOfRecords(records[:bloomOff])...)
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
+		// maxKey 只读最后一个数据块即可得到，无需扫描全部记录。
+		lb := blocks[len(blocks)-1]
+		if lb.length > 0 && lb.offset >= 0 && lb.offset <= bloomOff && lb.length <= bloomOff-lb.offset {
+			buf := make([]byte, lb.length)
+			if _, err := f.ReadAt(buf, lb.offset); err == nil {
+				st.maxKey = lastKeyFromBlock(buf)
+			}
+		}
+		if st.maxKey == nil {
+			st.maxKey = append([]byte(nil), st.minKey...)
+		}
 	}
 	return &sstReader{st: st, file: f, bloom: bf}, nil
 }
 
-// lastKeyOfRecords 返回记录区的最后一个键。
-func lastKeyOfRecords(records []byte) []byte {
-	rest := records
+// lastKeyFromBlock 从单个数据块中解析最后一条记录的 key（只扫描块内字节）。
+func lastKeyFromBlock(buf []byte) []byte {
 	var last []byte
+	rest := buf
 	for len(rest) > 0 {
-		_, k, _, _, n, err := decodeSSTRecord(rest)
-		if err != nil {
+		if len(rest) < 2 {
 			break
 		}
-		last = k
-		rest = rest[n:]
+		rest = rest[2:]
+		var err error
+		if _, rest, err = consumeUvarint(rest); err != nil {
+			break
+		}
+		var keyLen uint64
+		if keyLen, rest, err = consumeUvarint(rest); err != nil {
+			break
+		}
+		if uint64(len(rest)) < keyLen {
+			break
+		}
+		last = rest[:keyLen]
+		rest = rest[keyLen:]
+		var docLen uint64
+		if docLen, rest, err = consumeUvarint(rest); err != nil {
+			break
+		}
+		if uint64(len(rest)) < docLen {
+			break
+		}
+		rest = rest[docLen:]
 	}
-	return last
+	return append([]byte(nil), last...)
 }
 
 // decodeSSTRecord 解码一条 sstable 记录。
@@ -818,10 +857,16 @@ func (s *lsmStore) Flush() ([]string, error) {
 
 // Recover 从磁盘恢复：按 MANIFEST 给出的文件清单加载 sstable。
 func (s *lsmStore) Recover(files []string) error {
+	seen := map[string]struct{}{}
 	for _, name := range files {
 		if !strings.HasPrefix(name, "sst-") || !strings.HasSuffix(name, ".sst") {
 			continue
 		}
+		// 旧 MANIFEST 可能重复列出同一文件；去重避免重复加载与清单膨胀。
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
 		// 文件名：sst-<gen>-l<level>-<ks>-<seq>.sst
 		parts := strings.Split(name, "-")
 		if len(parts) < 5 || !strings.HasPrefix(parts[2], "l") {
