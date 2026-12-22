@@ -14,7 +14,10 @@
 // 用法：
 //
 //	go run ./cmd/bench -engine=lsm -phase=seed,put,query,delete -count=50000 \
-//	    -concurrency=32 -duration=60s -influx-url=http://127.0.0.1:8086
+//	    -concurrency=32 -duration=60s -seed=42 -influx-url=http://127.0.0.1:8086
+//
+// -seed 固定后，key→大小/前缀/元数据的映射完全确定且与并发调度无关，
+// 因此 LSM 与 B+ 树两轮拿到完全相同的 IO 压力与主键写入顺序（随机前缀打乱主键序）。
 package main
 
 import (
@@ -141,7 +144,7 @@ func observe(tags map[string]string, d time.Duration, ok bool) {
 
 // ---- 阶段 ----
 
-func runSeed(c *benchClient, bucket string, count, concurrency, minSize, maxSize int) {
+func runSeed(c *benchClient, bucket string, count, concurrency, minSize, maxSize int, seed uint64) {
 	c.createBucket(bucket)
 	payload := make([]byte, maxSize)
 	fillPayload(payload, 42)
@@ -152,14 +155,14 @@ func runSeed(c *benchClient, bucket string, count, concurrency, minSize, maxSize
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			r := rand.New(rand.NewPCG(uint64(worker)+1, 7))
 			for {
 				n := keySeq.Add(1)
 				if n > int64(count) {
 					return
 				}
-				key := fmt.Sprintf("obj-%08d", n)
-				size := randInt(r, minSize, maxSize)
+				key := seedKey(seed, n)
+				// size 由 (seed, n) 单独派生，worker 抢到哪个 n 不影响其大小。
+				size := randInt(objectRand(seed, n), minSize, maxSize)
 				ct := contentTypeSet[n%int64(len(contentTypeSet))]
 				meta := map[string]string{"owner": fmt.Sprintf("user%d", n%10), "project": fmt.Sprintf("proj%d", n%5)}
 				start := time.Now()
@@ -178,7 +181,7 @@ func runSeed(c *benchClient, bucket string, count, concurrency, minSize, maxSize
 	fmt.Printf("seed: %d objects uploaded\n", count)
 }
 
-func runPut(c *benchClient, bucket string, d time.Duration, concurrency, minSize, maxSize int) {
+func runPut(c *benchClient, bucket string, d time.Duration, concurrency, minSize, maxSize int, seed uint64) {
 	payload := make([]byte, maxSize)
 	fillPayload(payload, 1)
 
@@ -190,11 +193,12 @@ func runPut(c *benchClient, bucket string, d time.Duration, concurrency, minSize
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			r := rand.New(rand.NewPCG(uint64(worker)+1000, 11))
+			r := rand.New(rand.NewPCG(seed, uint64(worker)+1000))
 			var seq int64
 			for time.Now().Before(deadline) {
 				seq++
-				key := fmt.Sprintf("put-%d-%d", worker, seq)
+				// 随机前缀 + put 键：避免所有 put 键按写入序聚集在主键尾部。
+				key := fmt.Sprintf("%08x-put-%d-%d", r.Uint64N(1<<32), worker, seq)
 				size := randInt(r, minSize, maxSize)
 				ct := contentTypeSet[r.IntN(len(contentTypeSet))]
 				meta := map[string]string{"owner": fmt.Sprintf("user%d", r.IntN(10))}
@@ -224,7 +228,7 @@ func runPut(c *benchClient, bucket string, d time.Duration, concurrency, minSize
 // 前缀 / SQL 混进一个 op=query 里，五类查询成本差一个数量级，混在一起既看不出
 // 差异来自哪里，也给不出可解释的分位数。这里逐类分开，且补了两类对「有序结构」
 // 最敏感的负载：pointget（主键定位 + 顺扫）与 negative（命中为空的负查询）。
-func runQuery(c *benchClient, bucket string, d time.Duration, concurrency int) {
+func runQuery(c *benchClient, bucket string, d time.Duration, concurrency int, seed uint64) {
 	var ops, errors atomic.Int64
 	deadline := time.Now().Add(d)
 	var wg sync.WaitGroup
@@ -232,7 +236,7 @@ func runQuery(c *benchClient, bucket string, d time.Duration, concurrency int) {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			r := rand.New(rand.NewPCG(uint64(worker)+2000, 13))
+			r := rand.New(rand.NewPCG(seed, uint64(worker)+2000))
 			for time.Now().Before(deadline) {
 				start := time.Now()
 				code := 0
@@ -253,18 +257,19 @@ func runQuery(c *benchClient, bucket string, d time.Duration, concurrency int) {
 					after := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 					q := url.Values{"after": {after}, "limit": {"100"}}
 					code, _, err = c.search(bucket, q)
-				case 3: // 前缀（bucket 主键扫描）
+				case 3: // 前缀（bucket 主键扫描）：取随机键的前 2 位十六进制前缀
 					qtype = "prefix"
-					q := url.Values{"prefix": {"obj-0000"}, "limit": {"100"}}
+					pk := seedKey(seed, int64(r.IntN(seedObjects)))
+					q := url.Values{"prefix": {pk[:2]}, "limit": {"100"}}
 					code, _, err = c.search(bucket, q)
 				case 4: // 点查：主键等值，有序结构的最理想场景
 					qtype = "pointget"
-					key := fmt.Sprintf("obj-%08d", r.IntN(seedObjects))
+					key := seedKey(seed, int64(r.IntN(seedObjects)))
 					q := url.Values{"key": {key}, "limit": {"10"}}
 					code, _, err = c.search(bucket, q)
 				case 5: // 负查询：命中必然为空，考察 Seek 定位与索引早停
 					qtype = "negative"
-					q := url.Values{"prefix": {fmt.Sprintf("absent-%08d", r.IntN(1<<20))}, "limit": {"10"}}
+					q := url.Values{"prefix": {fmt.Sprintf("zz-absent-%08d", r.IntN(1<<20))}, "limit": {"10"}}
 					code, _, err = c.search(bucket, q)
 				default: // SQL
 					qtype = "sql"
@@ -290,7 +295,7 @@ func runQuery(c *benchClient, bucket string, d time.Duration, concurrency int) {
 // runDelete 并发删除已 seed 的对象（每轮独立 key 空间，避免误删查询阶段的数据）。
 // 删除是两套有序结构差异最大的操作（摘主键 + 摘 4 个二级索引 + promoteLatest 范围扫），
 // 改造前的实验完全没有覆盖。
-func runDelete(c *benchClient, bucket string, d time.Duration, concurrency, count int) {
+func runDelete(c *benchClient, bucket string, d time.Duration, concurrency, count int, seed uint64) {
 	var ops, errors atomic.Int64
 	var keySeq atomic.Int64
 	deadline := time.Now().Add(d)
@@ -304,7 +309,7 @@ func runDelete(c *benchClient, bucket string, d time.Duration, concurrency, coun
 				if n > int64(count) {
 					return
 				}
-				key := fmt.Sprintf("obj-%08d", n)
+				key := seedKey(seed, n)
 				start := time.Now()
 				code, err := c.deleteObject(bucket, key)
 				tags := map[string]string{"op": "delete"}
@@ -323,6 +328,24 @@ func runDelete(c *benchClient, bucket string, d time.Duration, concurrency, coun
 }
 
 // ---- 工具 ----
+
+// objectRand 把 (seed, 序号) 混合成独立的确定性随机流。
+// 这样同一序号的对象在两轮（LSM / B+ 树）里大小完全相同，
+// 且不受并发 worker 调度先后影响。
+func objectRand(seed uint64, n int64) *rand.Rand {
+	x := seed ^ (uint64(n) + 0x9e3779b97f4a7c15)
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	x ^= x >> 31
+	return rand.New(rand.NewPCG(seed, x))
+}
+
+// seedKey 生成带确定性随机前缀的对象键：前缀打乱主键序，
+// 避免按 obj-00000001 顺序写入时主键完全顺序追加、掩盖 B+ 树页分裂差异。
+func seedKey(seed uint64, n int64) string {
+	prefix := objectRand(seed, n).Uint64N(1 << 32)
+	return fmt.Sprintf("%08x-obj-%08d", prefix, n)
+}
 
 func randInt(r *rand.Rand, lo, hi int) int {
 	if hi <= lo {
@@ -373,6 +396,7 @@ func main() {
 	minSize := flag.Int("min-size", 1024, "min object bytes")
 	maxSize := flag.Int("max-size", 65536, "max object bytes")
 	round := flag.String("round", "", "round label for metrics (e.g. r1)")
+	seed := flag.Uint64("seed", 1, "fixed workload seed (same across engines for identical IO pressure)")
 	flag.Parse()
 
 	seedObjects = *count
@@ -392,16 +416,16 @@ func main() {
 
 	phases := parsePhases(*phase)
 	if phases["seed"] {
-		runSeed(c, *bucket, *count, *concurrency, *minSize, *maxSize)
+		runSeed(c, *bucket, *count, *concurrency, *minSize, *maxSize, *seed)
 	}
 	if phases["put"] {
-		runPut(c, *bucket, *duration, *concurrency, *minSize, *maxSize)
+		runPut(c, *bucket, *duration, *concurrency, *minSize, *maxSize, *seed)
 	}
 	if phases["query"] {
-		runQuery(c, *bucket, *duration, *concurrency)
+		runQuery(c, *bucket, *duration, *concurrency, *seed)
 	}
 	if phases["delete"] {
-		runDelete(c, *bucket, *duration, *concurrency, *count)
+		runDelete(c, *bucket, *duration, *concurrency, *count, *seed)
 	}
 
 	if flusher != nil {

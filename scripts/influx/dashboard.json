@@ -1,88 +1,466 @@
-{
-  "apiVersion": "influxdata.com/v2alpha1",
-  "kind": "Package",
-  "metadata": {
-    "name": "gos3-lsm-vs-btree"
-  },
-  "spec": {
-    "resources": [
-      {
-        "apiVersion": "influxdata.com/v2alpha1",
-        "kind": "Dashboard",
-        "metadata": {
-          "name": "gos3-lsm-vs-btree"
-        },
-        "spec": {
-          "name": "gos3 LSM vs B+ Tree",
-          "description": "对象上传与索引查询对照实验（metrics_lsm vs metrics_btree 两桶 union，按 engine 分组）",
-          "charts": [
+[
+  {
+    "apiVersion": "influxdata.com/v2alpha1",
+    "kind": "Dashboard",
+    "metadata": {
+      "name": "gos3-lsm-vs-btree"
+    },
+    "spec": {
+      "name": "gos3 LSM vs B+ Tree",
+      "description": "对象上传与索引查询对照实验（metrics_lsm vs metrics_btree 两桶 union，按 engine 分组）",
+      "charts": [
+        {
+          "kind": "Xy",
+          "name": "PUT 吞吐 (ops/s)",
+          "queries": [
             {
-              "kind": "xy",
-              "name": "PUT 吞吐 (ops/flush)",
-              "queries": [{ "name": "", "editMode": "advanced", "text": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"bench_client\")\n  |> filter(fn: (r) => r._field == \"count\" and r.op == \"put\")\n  |> aggregateWindow(every: 5s, fn: sum, createEmpty: false)\n  |> group(columns: [\"engine\"])\n  |> yield(name: \"put_ops\")", "builderConfig": { "buckets": [], "tags": [], "functions": [] } }],
-              "colors": [{ "hex": "#31C0F6" }, { "hex": "#F95F53" }],
-              "axes": [{ "name": "x" }, { "name": "y" }],
-              "geom": "line", "height": 2, "width": 6, "xPos": 0, "yPos": 0, "xCol": "_time", "yCol": "_value"
-            },
-            {
-              "kind": "xy",
-              "name": "PUT 延迟 p50/p95/p99 (ms)",
-              "queries": [{ "name": "", "editMode": "advanced", "text": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"bench_client\")\n  |> filter(fn: (r) => r.op == \"put\")\n  |> filter(fn: (r) => r._field =~ /^dur_p(50|95|99)_ms$/)\n  |> group(columns: [\"engine\", \"_field\"])\n  |> yield(name: \"put_latency\")", "builderConfig": { "buckets": [], "tags": [], "functions": [] } }],
-              "colors": [{ "hex": "#31C0F6" }, { "hex": "#F95F53" }],
-              "axes": [{ "name": "x" }, { "name": "y" }],
-              "geom": "line", "height": 2, "width": 6, "xPos": 0, "yPos": 2, "xCol": "_time", "yCol": "_value"
-            },
-            {
-              "kind": "xy",
-              "name": "查询吞吐 (qps/flush)",
-              "queries": [{ "name": "", "editMode": "advanced", "text": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\")\n  |> filter(fn: (r) => r._field == \"count\" and r.op == \"search\")\n  |> aggregateWindow(every: 5s, fn: sum, createEmpty: false)\n  |> group(columns: [\"engine\"])\n  |> yield(name: \"query_ops\")", "builderConfig": { "buckets": [], "tags": [], "functions": [] } }],
-              "colors": [{ "hex": "#31C0F6" }, { "hex": "#F95F53" }],
-              "axes": [{ "name": "x" }, { "name": "y" }],
-              "geom": "line", "height": 2, "width": 6, "xPos": 0, "yPos": 4, "xCol": "_time", "yCol": "_value"
-            },
-            {
-              "kind": "xy",
-              "name": "查询延迟 p50/p95/p99 (ms)",
-              "queries": [{ "name": "", "editMode": "advanced", "text": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\")\n  |> filter(fn: (r) => r.op == \"search\")\n  |> filter(fn: (r) => r._field =~ /^dur_p(50|95|99)_ms$/)\n  |> group(columns: [\"engine\", \"_field\"])\n  |> yield(name: \"query_latency\")", "builderConfig": { "buckets": [], "tags": [], "functions": [] } }],
-              "colors": [{ "hex": "#31C0F6" }, { "hex": "#F95F53" }],
-              "axes": [{ "name": "x" }, { "name": "y" }],
-              "geom": "line", "height": 2, "width": 6, "xPos": 0, "yPos": 6, "xCol": "_time", "yCol": "_value"
-            },
-            {
-              "kind": "xy",
-              "name": "索引 apply 延迟 (ms)",
-              "queries": [{ "name": "", "editMode": "advanced", "text": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\")\n  |> filter(fn: (r) => r.op == \"apply\")\n  |> filter(fn: (r) => r._field =~ /^dur_p(50|95|99)_ms$/)\n  |> group(columns: [\"engine\", \"_field\"])\n  |> yield(name: \"apply_latency\")", "builderConfig": { "buckets": [], "tags": [], "functions": [] } }],
-              "colors": [{ "hex": "#31C0F6" }, { "hex": "#F95F53" }],
-              "axes": [{ "name": "x" }, { "name": "y" }],
-              "geom": "line", "height": 2, "width": 6, "xPos": 6, "yPos": 0, "xCol": "_time", "yCol": "_value"
-            },
-            {
-              "kind": "xy",
-              "name": "索引滞后 / 背压 (queue_len, dropped)",
-              "queries": [{ "name": "", "editMode": "advanced", "text": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\")\n  |> filter(fn: (r) => r._field == \"queue_len\" or r._field == \"dropped\")\n  |> group(columns: [\"engine\", \"_field\"])\n  |> yield(name: \"catalog_lag\")", "builderConfig": { "buckets": [], "tags": [], "functions": [] } }],
-              "colors": [{ "hex": "#31C0F6" }, { "hex": "#F95F53" }],
-              "axes": [{ "name": "x" }, { "name": "y" }],
-              "geom": "line", "height": 2, "width": 6, "xPos": 6, "yPos": 2, "xCol": "_time", "yCol": "_value"
-            },
-            {
-              "kind": "xy",
-              "name": "索引规模 (docs)",
-              "queries": [{ "name": "", "editMode": "advanced", "text": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\")\n  |> filter(fn: (r) => r._field == \"docs\")\n  |> group(columns: [\"engine\"])\n  |> yield(name: \"docs\")", "builderConfig": { "buckets": [], "tags": [], "functions": [] } }],
-              "colors": [{ "hex": "#31C0F6" }, { "hex": "#F95F53" }],
-              "axes": [{ "name": "x" }, { "name": "y" }],
-              "geom": "line", "height": 2, "width": 6, "xPos": 6, "yPos": 4, "xCol": "_time", "yCol": "_value"
-            },
-            {
-              "kind": "xy",
-              "name": "查询选择性 (scanned vs returned)",
-              "queries": [{ "name": "", "editMode": "advanced", "text": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\")\n  |> filter(fn: (r) => r.op == \"search\")\n  |> filter(fn: (r) => r._field == \"scanned\" or r._field == \"returned\")\n  |> aggregateWindow(every: 10s, fn: sum, createEmpty: false)\n  |> group(columns: [\"engine\", \"scan_mode\", \"_field\"])\n  |> yield(name: \"selectivity\")", "builderConfig": { "buckets": [], "tags": [], "functions": [] } }],
-              "colors": [{ "hex": "#31C0F6" }, { "hex": "#F95F53" }],
-              "axes": [{ "name": "x" }, { "name": "y" }],
-              "geom": "line", "height": 2, "width": 6, "xPos": 6, "yPos": 6, "xCol": "_time", "yCol": "_value"
+              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"bench_client\")\n  |> filter(fn: (r) => r._field == \"count\" and r.op == \"put\")\n  |> aggregateWindow(every: 5s, fn: sum, createEmpty: false)\n  |> map(fn: (r) => ({r with _value: float(v: r._value) / 5.0}))\n  |> group(columns: [\"engine\"])\n  |> yield(name: \"put_ops_per_sec\")"
             }
-          ]
+          ],
+          "colors": [
+            {
+              "hex": "#31C0F6",
+              "name": "graph0",
+              "type": "scale"
+            },
+            {
+              "hex": "#F95F53",
+              "name": "graph1",
+              "type": "scale"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "base": "10",
+              "scale": "linear"
+            }
+          ],
+          "geom": "line",
+          "position": "stacked",
+          "height": 2,
+          "width": 6,
+          "xPos": 0,
+          "yPos": 0,
+          "xCol": "_time",
+          "yCol": "_value"
+        },
+        {
+          "kind": "Xy",
+          "name": "PUT 平均延迟 (ms)",
+          "queries": [
+            {
+              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"bench_client\" and r.op == \"put\")\n  |> filter(fn: (r) => r._field == \"count\" or r._field == \"dur_sum_ms\")\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> map(fn: (r) => ({r with _field: \"mean_ms\", _value: r.dur_sum_ms / float(v: r.count)}))\n  |> group(columns: [\"engine\"])\n  |> yield(name: \"put_mean_latency\")"
+            }
+          ],
+          "colors": [
+            {
+              "hex": "#31C0F6",
+              "name": "graph0",
+              "type": "scale"
+            },
+            {
+              "hex": "#F95F53",
+              "name": "graph1",
+              "type": "scale"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "base": "10",
+              "scale": "linear"
+            }
+          ],
+          "geom": "line",
+          "position": "stacked",
+          "height": 2,
+          "width": 6,
+          "xPos": 6,
+          "yPos": 0,
+          "xCol": "_time",
+          "yCol": "_value"
+        },
+        {
+          "kind": "Xy",
+          "name": "查询吞吐，按 qtype 拆分",
+          "queries": [
+            {
+              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"bench_client\")\n  |> filter(fn: (r) => r._field == \"count\" and r.op == \"query\")\n  |> aggregateWindow(every: 10s, fn: sum, createEmpty: false)\n  |> group(columns: [\"engine\", \"qtype\"])\n  |> yield(name: \"query_ops_by_qtype\")"
+            }
+          ],
+          "colors": [
+            {
+              "hex": "#31C0F6",
+              "name": "graph0",
+              "type": "scale"
+            },
+            {
+              "hex": "#F95F53",
+              "name": "graph1",
+              "type": "scale"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "base": "10",
+              "scale": "linear"
+            }
+          ],
+          "geom": "line",
+          "position": "stacked",
+          "height": 2,
+          "width": 6,
+          "xPos": 0,
+          "yPos": 2,
+          "xCol": "_time",
+          "yCol": "_value"
+        },
+        {
+          "kind": "Xy",
+          "name": "查询平均延迟，按 qtype 拆分",
+          "queries": [
+            {
+              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"bench_client\" and r.op == \"query\")\n  |> filter(fn: (r) => r._field == \"count\" or r._field == \"dur_sum_ms\")\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> map(fn: (r) => ({r with _field: \"mean_ms\", _value: r.dur_sum_ms / float(v: r.count)}))\n  |> group(columns: [\"engine\", \"qtype\"])\n  |> yield(name: \"query_mean_latency_by_qtype\")"
+            }
+          ],
+          "colors": [
+            {
+              "hex": "#31C0F6",
+              "name": "graph0",
+              "type": "scale"
+            },
+            {
+              "hex": "#F95F53",
+              "name": "graph1",
+              "type": "scale"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "base": "10",
+              "scale": "linear"
+            }
+          ],
+          "geom": "line",
+          "position": "stacked",
+          "height": 2,
+          "width": 6,
+          "xPos": 6,
+          "yPos": 2,
+          "xCol": "_time",
+          "yCol": "_value"
+        },
+        {
+          "kind": "Xy",
+          "name": "索引 apply 平均延迟 (ms)",
+          "queries": [
+            {
+              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\" and r.op == \"apply\")\n  |> filter(fn: (r) => r._field == \"count\" or r._field == \"dur_sum_ms\")\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> map(fn: (r) => ({r with _field: \"mean_ms\", _value: r.dur_sum_ms / float(v: r.count)}))\n  |> group(columns: [\"engine\"])\n  |> yield(name: \"index_apply_mean_ms\")"
+            }
+          ],
+          "colors": [
+            {
+              "hex": "#31C0F6",
+              "name": "graph0",
+              "type": "scale"
+            },
+            {
+              "hex": "#F95F53",
+              "name": "graph1",
+              "type": "scale"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "base": "10",
+              "scale": "linear"
+            }
+          ],
+          "geom": "line",
+          "position": "stacked",
+          "height": 2,
+          "width": 6,
+          "xPos": 0,
+          "yPos": 4,
+          "xCol": "_time",
+          "yCol": "_value"
+        },
+        {
+          "kind": "Xy",
+          "name": "索引扫描平均延迟 (ms)",
+          "queries": [
+            {
+              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\" and r.op == \"search_scan\")\n  |> filter(fn: (r) => r._field == \"count\" or r._field == \"dur_sum_ms\")\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> map(fn: (r) => ({r with _field: \"mean_ms\", _value: r.dur_sum_ms / float(v: r.count)}))\n  |> group(columns: [\"engine\", \"scan_mode\"])\n  |> yield(name: \"search_scan_mean_ms\")"
+            }
+          ],
+          "colors": [
+            {
+              "hex": "#31C0F6",
+              "name": "graph0",
+              "type": "scale"
+            },
+            {
+              "hex": "#F95F53",
+              "name": "graph1",
+              "type": "scale"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "base": "10",
+              "scale": "linear"
+            }
+          ],
+          "geom": "line",
+          "position": "stacked",
+          "height": 2,
+          "width": 6,
+          "xPos": 6,
+          "yPos": 4,
+          "xCol": "_time",
+          "yCol": "_value"
+        },
+        {
+          "kind": "Xy",
+          "name": "扫描放大量 (scanned/returned)",
+          "queries": [
+            {
+              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\" and r.op == \"search\")\n  |> filter(fn: (r) => r._field == \"scanned\" or r._field == \"returned\")\n  |> aggregateWindow(every: 10s, fn: sum, createEmpty: false)\n  |> pivot(rowKey: [\"_time\", \"engine\", \"scan_mode\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> map(fn: (r) => ({r with _field: \"scan_amp\", _value: float(v: r.scanned) / float(v: r.returned)}))\n  |> group(columns: [\"engine\", \"scan_mode\"])\n  |> yield(name: \"scan_amplification\")"
+            }
+          ],
+          "colors": [
+            {
+              "hex": "#31C0F6",
+              "name": "graph0",
+              "type": "scale"
+            },
+            {
+              "hex": "#F95F53",
+              "name": "graph1",
+              "type": "scale"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "base": "10",
+              "scale": "linear"
+            }
+          ],
+          "geom": "line",
+          "position": "stacked",
+          "height": 2,
+          "width": 6,
+          "xPos": 0,
+          "yPos": 6,
+          "xCol": "_time",
+          "yCol": "_value"
+        },
+        {
+          "kind": "Xy",
+          "name": "写放大与空间占用 (bytes)",
+          "queries": [
+            {
+              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\")\n  |> filter(fn: (r) => r._field == \"disk_bytes\" or r._field == \"snap_bytes\" or r._field == \"heap_bytes\")\n  |> group(columns: [\"engine\", \"_field\"])\n  |> yield(name: \"space_usage\")"
+            }
+          ],
+          "colors": [
+            {
+              "hex": "#31C0F6",
+              "name": "graph0",
+              "type": "scale"
+            },
+            {
+              "hex": "#F95F53",
+              "name": "graph1",
+              "type": "scale"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "base": "10",
+              "scale": "linear"
+            }
+          ],
+          "geom": "line",
+          "position": "stacked",
+          "height": 2,
+          "width": 6,
+          "xPos": 6,
+          "yPos": 6,
+          "xCol": "_time",
+          "yCol": "_value"
+        },
+        {
+          "kind": "Xy",
+          "name": "索引滞后 / 背压",
+          "queries": [
+            {
+              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\")\n  |> filter(fn: (r) => r._field == \"queue_len\" or r._field == \"dropped\" or r._field == \"pending_wal\")\n  |> group(columns: [\"engine\", \"_field\"])\n  |> yield(name: \"catalog_lag\")"
+            }
+          ],
+          "colors": [
+            {
+              "hex": "#31C0F6",
+              "name": "graph0",
+              "type": "scale"
+            },
+            {
+              "hex": "#F95F53",
+              "name": "graph1",
+              "type": "scale"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "base": "10",
+              "scale": "linear"
+            }
+          ],
+          "geom": "line",
+          "position": "stacked",
+          "height": 2,
+          "width": 6,
+          "xPos": 0,
+          "yPos": 8,
+          "xCol": "_time",
+          "yCol": "_value"
+        },
+        {
+          "kind": "Xy",
+          "name": "索引规模 (docs)",
+          "queries": [
+            {
+              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\" and r._field == \"docs\")\n  |> group(columns: [\"engine\"])\n  |> yield(name: \"docs\")"
+            }
+          ],
+          "colors": [
+            {
+              "hex": "#31C0F6",
+              "name": "graph0",
+              "type": "scale"
+            },
+            {
+              "hex": "#F95F53",
+              "name": "graph1",
+              "type": "scale"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "base": "10",
+              "scale": "linear"
+            }
+          ],
+          "geom": "line",
+          "position": "stacked",
+          "height": 2,
+          "width": 6,
+          "xPos": 6,
+          "yPos": 8,
+          "xCol": "_time",
+          "yCol": "_value"
+        },
+        {
+          "kind": "Xy",
+          "name": "每轮中位数汇总 (ms)",
+          "queries": [
+            {
+              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"bench_client\" and (r.op == \"put\" or r.op == \"query\"))\n  |> filter(fn: (r) => r._field == \"count\" or r._field == \"dur_sum_ms\")\n  |> pivot(rowKey: [\"_time\", \"round\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> map(fn: (r) => ({r with _field: \"mean_ms\", _value: r.dur_sum_ms / float(v: r.count)}))\n  |> group(columns: [\"engine\", \"op\", \"round\"])\n  |> mean()\n  |> group(columns: [\"engine\", \"op\"])\n  |> median()\n  |> yield(name: \"per_round_median\")"
+            }
+          ],
+          "colors": [
+            {
+              "hex": "#31C0F6",
+              "name": "graph0",
+              "type": "scale"
+            },
+            {
+              "hex": "#F95F53",
+              "name": "graph1",
+              "type": "scale"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "base": "10",
+              "scale": "linear"
+            }
+          ],
+          "geom": "line",
+          "position": "stacked",
+          "height": 2,
+          "width": 6,
+          "xPos": 0,
+          "yPos": 10,
+          "xCol": "_time",
+          "yCol": "_value"
         }
-      }
-    ]
+      ]
+    }
   }
-}
+]

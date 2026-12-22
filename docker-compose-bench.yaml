@@ -35,8 +35,9 @@ services:
       GOMEMLIMIT: 256MiB
       GOGC: 50
     volumes:
-      - influxdb-bench-data:/var/lib/influxdb2
+      - .influxdb-bench-data:/var/lib/influxdb2
       - ./scripts/influx/init-buckets.sh:/docker-entrypoint-initdb.d/init-buckets.sh:ro
+      - ./scripts/influx:/scripts/influx:ro
     deploy:
       resources:
         limits:
@@ -47,6 +48,22 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
+
+  # 一次性任务：InfluxDB 就绪后自动导入/更新视图 Dashboard，无需手工粘贴 Flux。
+  influx-init:
+    image: influxdb:2.7
+    depends_on:
+      influxdb:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/scripts/influx/apply-dashboard.sh"]
+    command: ["/scripts/influx/dashboard.json"]
+    environment:
+      INFLUX_URL: http://influxdb:8086
+      INFLUX_ORG: "${DOCKER_INFLUXDB_INIT_ORG:-spring-watch}"
+      INFLUX_TOKEN: "${DOCKER_INFLUXDB_INIT_ADMIN_TOKEN:-sw-token-2024}"
+    volumes:
+      - ./scripts/influx:/scripts/influx:ro
+    restart: "no"
 
   gos3-lsm:
     build:
@@ -79,7 +96,7 @@ services:
       influxdb:
         condition: service_healthy
     volumes:
-      - bench-lsm-data:/data
+      - .bench-lsm-data:/data
     deploy:
       resources:
         limits:
@@ -123,7 +140,7 @@ services:
       influxdb:
         condition: service_healthy
     volumes:
-      - bench-btree-data:/data
+      - .bench-btree-data:/data
     deploy:
       resources:
         limits:
@@ -171,8 +188,10 @@ services:
       - "${BENCH_MIN_SIZE:-1024}"
       - -max-size
       - "${BENCH_MAX_SIZE:-65536}"
+      - -seed
+      - "${BENCH_SEED:-1}"
       - -phase
-      - "${BENCH_PHASE:-seed,put,query,delete}"
+      - "${BENCH_PHASE:-seed,put,query}"
     depends_on:
       gos3-lsm:
         condition: service_healthy
@@ -211,8 +230,10 @@ services:
       - "${BENCH_MIN_SIZE:-1024}"
       - -max-size
       - "${BENCH_MAX_SIZE:-65536}"
+      - -seed
+      - "${BENCH_SEED:-1}"
       - -phase
-      - "${BENCH_PHASE:-seed,put,query,delete}"
+      - "${BENCH_PHASE:-seed,put,query}"
     depends_on:
       gos3-btree:
         condition: service_healthy

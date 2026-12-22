@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // B+ 树后端：页式磁盘存储 + 页缓存 + checkpoint。
@@ -86,6 +87,9 @@ type btreePage struct {
 
 // btreePager 是页文件管理器：页的读写与页缓存。
 type btreePager struct {
+	// mu 保护页缓存及统计字段。读路径也会改页缓存（LRU touch / 淘汰 / 换入），
+	// 而引擎的只读锁允许 Status/Search/Stats 并发进入，因此 pager 必须自己加锁。
+	mu      sync.Mutex
 	path    string
 	file    *os.File
 	pages   map[uint32]*btreePage
@@ -119,6 +123,12 @@ func newBtreePager(path string, limit int) (*btreePager, error) {
 
 // get 取一页（命中页缓存则返回，否则从磁盘读入）。
 func (p *btreePager) get(num uint32) (*btreePage, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.getLocked(num)
+}
+
+func (p *btreePager) getLocked(num uint32) (*btreePage, error) {
 	if pg, ok := p.pages[num]; ok {
 		p.hit++
 		p.touch(num)
@@ -134,12 +144,12 @@ func (p *btreePager) get(num uint32) (*btreePage, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.put(num, pg)
+	p.putLocked(num, pg)
 	return pg, nil
 }
 
-// put 把页放入页缓存（必要时淘汰最久未用的脏页）。
-func (p *btreePager) put(num uint32, pg *btreePage) {
+// putLocked 把页放入页缓存（调用方必须持有 p.mu）。
+func (p *btreePager) putLocked(num uint32, pg *btreePage) {
 	if _, ok := p.pages[num]; !ok {
 		p.order = append(p.order, num)
 	}
@@ -194,15 +204,24 @@ func (p *btreePager) writePage(pg *btreePage) error {
 
 // alloc 分配一个新页号，返回该页。
 func (p *btreePager) alloc() *btreePage {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	num := p.nextNum
 	p.nextNum++
 	pg := &btreePage{num: num, leaf: true}
-	p.put(num, pg)
+	p.putLocked(num, pg)
 	return pg
 }
 
 // flushAll 把所有脏页写回磁盘。
 func (p *btreePager) flushAll() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.flushAllLocked()
+}
+
+// flushAllLocked 把所有脏页写回磁盘（调用方必须持有 p.mu）。
+func (p *btreePager) flushAllLocked() error {
 	for _, pg := range p.pages {
 		if pg.dirty {
 			if err := p.writePage(pg); err != nil {
@@ -214,9 +233,18 @@ func (p *btreePager) flushAll() error {
 	return p.file.Sync()
 }
 
+// cacheStats 在锁内读取缓存计数器。
+func (p *btreePager) cacheStats() (hit, miss uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.hit, p.miss
+}
+
 // close 关闭页文件。
 func (p *btreePager) close() error {
-	if err := p.flushAll(); err != nil {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.flushAllLocked(); err != nil {
 		p.file.Close()
 		return err
 	}
@@ -853,11 +881,12 @@ func (s *btreeStore) Close() error {
 
 // Stats 返回后端状态摘要。
 func (s *btreeStore) Stats() StoreStats {
+	hits, misses := s.pager.cacheStats()
 	st := StoreStats{
 		Levels:      1,
 		Checkpoints: s.checkpts,
-		CacheHits:   s.pager.hit,
-		CacheMisses: s.pager.miss,
+		CacheHits:   hits,
+		CacheMisses: misses,
 		Files:       len(s.pdir),
 	}
 	if info, err := os.Stat(filepath.Join(s.dir, "btree.page")); err == nil {

@@ -11,3 +11,6 @@ bench-results-local
 bench-results
 /bin
 开题报告
+.influxdb-bench-data
+.bench-lsm-data
+.bench-btree-data

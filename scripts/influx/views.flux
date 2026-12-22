@@ -1,8 +1,13 @@
 // gos3 LSM vs B+ 树对照实验 —— InfluxDB 视图（Flux 查询集）
 //
-// 用法：打开 InfluxDB 控制台 http://127.0.0.1:8086（admin / admin123456），
-// 进入 Data Explorer（或新建 Dashboard → Add Cell → 选 Flux / Script Editor），
-// 把下面每一段查询粘进去即可看到对应图表。
+// 用法：
+//   - 自动：scripts/influx/apply-dashboard.sh（compose 的 influx-init 服务 / run-bench*.sh 会调用）
+//     幂等导入 dashboard.json；打开 http://127.0.0.1:8086（admin / admin123456）
+//     → Dashboards → `gos3 LSM vs B+ Tree` 即可看全部 11 张图。
+//   - 手动：在 Data Explorer 里**一次只粘一段**（下面每个 union(...) 到 yield 是一段，
+//     整份文件含多个 yield，不能直接作为一个 cell 的查询）；并确认右上角时间范围覆盖实验时间
+//     （例如实验刚跑完选 Last 1 hour；只跑 seed 阶段时 op=put/query 的图为空属正常）。
+//   - Flux 中 count/aggregateWindow(sum) 结果是 uint，与浮点数运算前需 float(v: r.count)。
 //
 // 实验数据分两个 bucket：metrics_lsm / metrics_btree（由
 // scripts/influx/init-buckets.sh 创建）。视图用 union 合并两桶，
@@ -37,7 +42,7 @@ union(tables: [
   |> filter(fn: (r) => r._measurement == "bench_client")
   |> filter(fn: (r) => r._field == "count" and r.op == "put")
   |> aggregateWindow(every: 5s, fn: sum, createEmpty: false)
-  |> map(fn: (r) => ({r with _value: r._value / 5.0}))
+  |> map(fn: (r) => ({r with _value: float(v: r._value) / 5.0}))
   |> group(columns: ["engine"])
   |> yield(name: "put_ops_per_sec")
 
@@ -52,7 +57,7 @@ union(tables: [
   |> filter(fn: (r) => r._measurement == "bench_client" and r.op == "put")
   |> filter(fn: (r) => r._field == "count" or r._field == "dur_sum_ms")
   |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
-  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / r.count}))
+  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / float(v: r.count)}))
   |> group(columns: ["engine"])
   |> yield(name: "put_mean_latency")
 
@@ -80,7 +85,7 @@ union(tables: [
   |> filter(fn: (r) => r._measurement == "bench_client" and r.op == "query")
   |> filter(fn: (r) => r._field == "count" or r._field == "dur_sum_ms")
   |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
-  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / r.count}))
+  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / float(v: r.count)}))
   |> group(columns: ["engine", "qtype"])
   |> yield(name: "query_mean_latency_by_qtype")
 
@@ -95,7 +100,7 @@ union(tables: [
   |> filter(fn: (r) => r._measurement == "gos3_catalog" and r.op == "apply")
   |> filter(fn: (r) => r._field == "count" or r._field == "dur_sum_ms")
   |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
-  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / r.count}))
+  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / float(v: r.count)}))
   |> group(columns: ["engine"])
   |> yield(name: "index_apply_mean_ms")
 
@@ -110,7 +115,7 @@ union(tables: [
   |> filter(fn: (r) => r._measurement == "gos3_catalog" and r.op == "search_scan")
   |> filter(fn: (r) => r._field == "count" or r._field == "dur_sum_ms")
   |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
-  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / r.count}))
+  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / float(v: r.count)}))
   |> group(columns: ["engine", "scan_mode"])
   |> yield(name: "search_scan_mean_ms")
 
@@ -179,7 +184,7 @@ union(tables: [
   |> filter(fn: (r) => r._measurement == "bench_client" and (r.op == "put" or r.op == "query"))
   |> filter(fn: (r) => r._field == "count" or r._field == "dur_sum_ms")
   |> pivot(rowKey: ["_time", "round"], columnKey: ["_field"], valueColumn: "_value")
-  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / r.count}))
+  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / float(v: r.count)}))
   |> group(columns: ["engine", "op", "round"])
   |> mean()
   |> group(columns: ["engine", "op"])

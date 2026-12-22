@@ -28,6 +28,7 @@ BENCH_CONCURRENCY="${BENCH_CONCURRENCY:-16}"
 BENCH_DURATION="${BENCH_DURATION:-30s}"
 BENCH_PHASE="${BENCH_PHASE:-seed,put,query,delete}"
 BENCH_SNAP_DOCS="${BENCH_SNAP_DOCS:-20000}"
+BENCH_SEED="${BENCH_SEED:-1}"
 INFLUX_URL="${INFLUX_URL:-http://127.0.0.1:8086}"
 INFLUX_TOKEN="${INFLUX_TOKEN:-sw-token-2024}"
 INFLUX_ORG="${INFLUX_ORG:-spring-watch}"
@@ -67,6 +68,7 @@ cat <<EOF | tee "$OUT_DIR/plan.txt"
 每阶段时长        : $BENCH_DURATION
 阶段              : $BENCH_PHASE
 快照阈值(条)      : $BENCH_SNAP_DOCS
+随机种子          : $BENCH_SEED（两侧引擎共用，随机前缀打乱主键序）
 开始时间          : $(date -Is)
 EOF
 
@@ -87,6 +89,18 @@ wait_influx() {
   done
   echo "influxdb 未就绪" >&2
   return 1
+}
+
+# 幂等导入/更新视图 Dashboard，免去在 Influx 控制台手工粘贴 Flux 建图。
+ensure_dashboard() {
+  local cid
+  cid="$(docker compose -f "$COMPOSE_FILE" ps -q influxdb 2>/dev/null || true)"
+  [ -z "$cid" ] && cid="$(docker ps -qf name=gos3-bench-influxdb 2>/dev/null || true)"
+  if [ -z "$cid" ]; then return 0; fi
+  docker cp scripts/influx/dashboard.json "$cid:/tmp/gos3-dashboard.json" >/dev/null 2>&1 || return 0
+  docker cp scripts/influx/apply-dashboard.sh "$cid:/tmp/apply-dashboard.sh" >/dev/null 2>&1 || return 0
+  docker exec -e INFLUX_ORG="$INFLUX_ORG" -e INFLUX_TOKEN="$INFLUX_TOKEN" \
+    "$cid" sh /tmp/apply-dashboard.sh /tmp/gos3-dashboard.json >/dev/null 2>&1 || true
 }
 
 # 只删某个引擎的数据卷（保留 InfluxDB 指标卷：多轮指标累积在同一 bucket，
@@ -113,6 +127,7 @@ run_round() {
   BENCH_ROUND="$round" BENCH_SNAP_DOCS="$BENCH_SNAP_DOCS" \
     docker compose -f "$COMPOSE_FILE" --profile "$engine" up -d --wait influxdb "$server" >>"$log" 2>&1
   wait_influx
+  ensure_dashboard
 
   # 3) 一次性跑压测（round tag 由环境变量传进 bench 的全局 tag）
   local rc=0
@@ -122,6 +137,7 @@ run_round() {
   BENCH_CONCURRENCY="$BENCH_CONCURRENCY" \
   BENCH_DURATION="$BENCH_DURATION" \
   BENCH_PHASE="$BENCH_PHASE" \
+  BENCH_SEED="$BENCH_SEED" \
     docker compose -f "$COMPOSE_FILE" --profile "$engine" run --rm -T "$bench" 2>&1 | tee -a "$log"
   rc=${PIPESTATUS[0]}
   set -e
@@ -165,4 +181,4 @@ echo
 echo "== done =="
 echo "原始日志: $OUT_DIR"
 echo "统计报告: $OUT_DIR/report.md"
-echo "看板    : $INFLUX_URL （admin/admin123456），按 scripts/influx/views.flux 建图"
+echo "看板    : $INFLUX_URL （admin/admin123456）→ Dashboards → gos3 LSM vs B+ Tree（已自动导入）"
