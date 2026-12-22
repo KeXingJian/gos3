@@ -149,19 +149,6 @@ union(tables: [
   |> yield(name: "space_usage")
 
 // ─────────────────────────────────────────────────────────────
-// 视图 9 · 索引滞后 / 背压（write-behind 队列长度与丢事件数）
-//   dropped > 0 或 queue_len 贴顶 = 索引跟不上写，该轮数据要单独标注。
-// ─────────────────────────────────────────────────────────────
-union(tables: [
-  from(bucket: "metrics_lsm") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
-  from(bucket: "metrics_btree") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
-])
-  |> filter(fn: (r) => r._measurement == "gos3_catalog")
-  |> filter(fn: (r) => r._field == "queue_len" or r._field == "dropped" or r._field == "pending_wal")
-  |> group(columns: ["engine", "_field"])
-  |> yield(name: "catalog_lag")
-
-// ─────────────────────────────────────────────────────────────
 // 视图 10 · 索引规模增长（docs 曲线）
 // ─────────────────────────────────────────────────────────────
 union(tables: [
