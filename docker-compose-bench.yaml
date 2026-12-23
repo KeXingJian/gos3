@@ -229,7 +229,7 @@ services:
       - -bucket
       - ${BENCH_BUCKET:-bench}
       - -count
-      - "${BENCH_COUNT:-100000}"
+      - "${BENCH_COUNT:-1000}"
       - -concurrency
       - "${BENCH_CONCURRENCY:-16}"
       - -duration
@@ -273,7 +273,7 @@ services:
       - -bucket
       - ${BENCH_BUCKET:-bench}
       - -count
-      - "${BENCH_COUNT:-100000}"
+      - "${BENCH_COUNT:-1000}"
       - -concurrency
       - "${BENCH_CONCURRENCY:-16}"
       - -duration

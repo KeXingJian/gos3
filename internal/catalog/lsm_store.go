@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -485,18 +486,52 @@ func decodeSSTRecord(data []byte) (ks Keyspace, key []byte, doc *Doc, tomb bool,
 	return ks, key, doc, tomb, n, nil
 }
 
+// frozenTable 是一份已冻结、等待后台写盘的 memtable + 墓碑表快照。
+//
+// 冻结后不再写入：后台 flusher 只读它写 SSTable，写路径立即切到新 memtable，
+// 读路径在 SSTable 发布前仍能通过 frozen 列表看到它。
+type frozenTable struct {
+	ks      Keyspace
+	mem     *omap
+	tomb    *omap
+	name    string
+	entries int
+	done    chan struct{}
+	err     error
+}
+
 // lsmStore 是 LSM 后端实现。
+//
+// 并发模型：mu 保护 memtable/frozen/levels 等结构状态；写路径（Upsert/Delete）
+// 只在内存跳表和边界切换上持写锁；SSTable 编码 + fsync（flushKeyspace 的
+// 磁盘部分）和 compaction 的文件读写都在锁外执行，只有发布结果时短暂持锁。
 type lsmStore struct {
 	dir             string
 	cfg             Config
 	gen             uint64
-	mems            map[Keyspace]*omap // 每个键空间一个 memtable（跳表）
-	tombs           map[Keyspace]*omap // 每个键空间一个墓碑表（跳表）
-	levels          [][]*sstReader     // 每层的 sstable 列表（按创建顺序，先老后新）
+	mems            map[Keyspace]*omap          // 每个键空间一个活跃 memtable（跳表）
+	tombs           map[Keyspace]*omap          // 每个键空间一个活跃墓碑表（跳表）
+	frozen          map[Keyspace][]*frozenTable // 已冻结、尚未发布为 SST 的表（按冻结顺序，旧的在前）
+	levels          [][]*sstReader              // 每层的 sstable 列表（按创建顺序，先老后新）
 	compactionCount uint64
 	bloomChecked    uint64
 	bloomSkipped    uint64
 	sstSeq          int
+
+	// mu 保护上面所有结构字段；文件 I/O 不在锁内做。
+	mu sync.RWMutex
+
+	// 后台 flusher：单个 goroutine 按全局 FIFO 写冻结表，保证同键空间 L0 顺序。
+	flushQueue     []*frozenTable
+	flushInflight  *frozenTable
+	flushCond      *sync.Cond
+	flushStop      bool
+	flusherStarted bool
+	flushDone      chan struct{}
+	flushErr       error
+
+	// compactMu 串行化 compaction，避免 Engine 后台执行器与独立后端 fallback 并发合并。
+	compactMu sync.Mutex
 
 	// compactNotify 是异步执行器的唤醒回调（由 Engine 注入）。
 	// 为 nil 时表示独立使用后端（测试/bench），调度会退化为同步执行。
@@ -514,7 +549,9 @@ func newLSMStore(cfg Config) (kvStore, error) {
 	s := &lsmStore{dir: cfg.Dir, cfg: cfg, gen: cfg.Gen,
 		mems:   map[Keyspace]*omap{},
 		tombs:  map[Keyspace]*omap{},
+		frozen: map[Keyspace][]*frozenTable{},
 		levels: make([][]*sstReader, len(lsmLevelSizes))}
+	s.flushCond = sync.NewCond(&s.mu)
 	return s, nil
 }
 
@@ -547,21 +584,12 @@ func (s *lsmStore) tomb(k Keyspace) *omap {
 	return m
 }
 
-// flushKeyspace 把某个键空间的 memtable 与墓碑表刷成 L0 sstable。
-func (s *lsmStore) flushKeyspace(k Keyspace) error {
-	m, ok := s.mems[k]
-	if !ok {
-		return nil
-	}
-	tb := s.tombs[k]
-	if m.Len() == 0 && tb.Len() == 0 {
-		return nil
-	}
-	name := fmt.Sprintf("sst-%d-l0-%s-%06d.sst", s.gen, k.String(), s.sstSeq)
-	s.sstSeq++
-	w, err := newSSTWriterOpt(filepath.Join(s.dir, name), 0, k, s.cfg.NoBloom)
+// writeMemTableSST 把一份 memtable + 墓碑表写成指定路径的 L0 SSTable。
+// 只读不可变表，不访问 lsmStore 的结构字段，因此可以在不持锁时调用。
+func writeMemTableSST(path string, ks Keyspace, m, tb *omap, noBloom bool) (*sstReader, error) {
+	w, err := newSSTWriterOpt(path, 0, ks, noBloom)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// 墓碑与普通键都是有序跳表，直接双指针归并成一条严格递增的流。
 	// 同一个键墓碑优先，避免被同键的普通值覆盖。
@@ -588,20 +616,20 @@ func (s *lsmStore) flushKeyspace(k Keyspace) error {
 			// 否则记录长度与内容对不上，解码时会报 "doc truncated"。
 			if err := w.add(ti.Key(), ti.Doc(), true); err != nil {
 				w.abort()
-				return err
+				return nil, err
 			}
 			ti.Next()
 		case cmp < 0:
 			if err := w.add(mi.Key(), mi.Doc(), false); err != nil {
 				w.abort()
-				return err
+				return nil, err
 			}
 			mi.Next()
 		default:
 			// 同一个键：墓碑优先，两条一起前进。
 			if err := w.add(ti.Key(), ti.Doc(), true); err != nil {
 				w.abort()
-				return err
+				return nil, err
 			}
 			mi.Next()
 			ti.Next()
@@ -610,31 +638,170 @@ func (s *lsmStore) flushKeyspace(k Keyspace) error {
 	st, err := w.finish()
 	if err != nil {
 		w.abort()
-		return err
+		return nil, err
 	}
 	r, err := openSSTable(st.path, 0)
+	if err != nil {
+		_ = os.Remove(st.path)
+		return nil, err
+	}
+	return r, nil
+}
+
+// flushKeyspaceLocked 在持有 s.mu 写锁时把活跃 memtable 同步刷成 L0。
+// 显式 Flush（快照/重建）与测试走这里；自动阈值路径走 freezeKeyspaceLocked。
+func (s *lsmStore) flushKeyspaceLocked(k Keyspace) error {
+	m, ok := s.mems[k]
+	if !ok {
+		return nil
+	}
+	tb := s.tombs[k]
+	if m.Len() == 0 && tb.Len() == 0 {
+		return nil
+	}
+	entries := m.Len() + tb.Len()
+	flushStart := time.Now()
+	defer func() {
+		observeBackend("flush", k.String(), time.Since(flushStart))
+		addBackendCount("flush", k.String(), "writes", uint64(entries))
+	}()
+	name := fmt.Sprintf("sst-%d-l0-%s-%06d.sst", s.gen, k.String(), s.sstSeq)
+	s.sstSeq++
+	r, err := writeMemTableSST(filepath.Join(s.dir, name), k, m, tb, s.cfg.NoBloom)
 	if err != nil {
 		return err
 	}
 	s.levels[0] = append(s.levels[0], r)
 	s.mems[k] = newOmap()
 	s.tombs[k] = newOmap()
-	return s.scheduleCompaction()
+	return nil
 }
 
-// flushAll 把所有键空间的 memtable 刷盘。
-func (s *lsmStore) flushAll() error {
+// flushAllLocked 把全部活跃键空间同步刷盘（调用方持有 s.mu 写锁）。
+func (s *lsmStore) flushAllLocked() error {
 	for k := range s.mems {
-		if err := s.flushKeyspace(k); err != nil {
+		if err := s.flushKeyspaceLocked(k); err != nil {
 			return err
 		}
 	}
 	for k := range s.tombs {
-		if err := s.flushKeyspace(k); err != nil {
+		if err := s.flushKeyspaceLocked(k); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// freezeKeyspaceLocked 把活跃 memtable/墓碑表切换为冻结表并交给后台 flusher。
+// 写路径只做内存指针切换，不等待磁盘编码与 fsync。
+func (s *lsmStore) freezeKeyspaceLocked(k Keyspace) {
+	m := s.mem(k)
+	tb := s.tomb(k)
+	if m.Len() == 0 && tb.Len() == 0 {
+		return
+	}
+	name := fmt.Sprintf("sst-%d-l0-%s-%06d.sst", s.gen, k.String(), s.sstSeq)
+	s.sstSeq++
+	ft := &frozenTable{
+		ks: k, mem: m, tomb: tb, name: name,
+		entries: m.Len() + tb.Len(),
+		done:    make(chan struct{}),
+	}
+	s.frozen[k] = append(s.frozen[k], ft)
+	s.mems[k] = newOmap()
+	s.tombs[k] = newOmap()
+	s.flushQueue = append(s.flushQueue, ft)
+	s.startFlusherLocked()
+	s.flushCond.Signal()
+}
+
+// startFlusherLocked 惰性启动后台 flusher（调用方持有 s.mu 写锁）。
+func (s *lsmStore) startFlusherLocked() {
+	if s.flusherStarted {
+		return
+	}
+	s.flusherStarted = true
+	s.flushDone = make(chan struct{})
+	go s.flushLoop()
+}
+
+// removeFrozenLocked 从可见冻结列表中摘除已发布的表（调用方持有写锁）。
+func (s *lsmStore) removeFrozenLocked(ft *frozenTable) {
+	list := s.frozen[ft.ks]
+	for i, f := range list {
+		if f == ft {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(s.frozen, ft.ks)
+	} else {
+		s.frozen[ft.ks] = list
+	}
+}
+
+// flushLoop 是后台 flusher：单线程按 FIFO 把冻结表编码为 L0 SSTable。
+// 编码 + fsync 在锁外完成，发布时短暂持锁；这样同一键空间的 L0 文件顺序
+// 与冻结顺序一致，同时不会阻塞前台写路径。
+func (s *lsmStore) flushLoop() {
+	defer close(s.flushDone)
+	for {
+		s.mu.Lock()
+		for len(s.flushQueue) == 0 && !s.flushStop {
+			s.flushCond.Wait()
+		}
+		if s.flushStop {
+			s.mu.Unlock()
+			return
+		}
+		job := s.flushQueue[0]
+		s.flushQueue = s.flushQueue[1:]
+		s.flushInflight = job
+		s.mu.Unlock()
+
+		flushStart := time.Now()
+		r, err := writeMemTableSST(filepath.Join(s.dir, job.name), job.ks, job.mem, job.tomb, s.cfg.NoBloom)
+		observeBackend("flush", job.ks.String(), time.Since(flushStart))
+		addBackendCount("flush", job.ks.String(), "writes", uint64(job.entries))
+
+		s.mu.Lock()
+		if err == nil {
+			// 同一把锁内发布 SST 并摘除冻结表：读路径要么看到冻结表、
+			// 要么看到 SSTable，不会同时看到两份或都看不到。
+			s.levels[0] = append(s.levels[0], r)
+			s.removeFrozenLocked(job)
+		} else {
+			job.err = err
+			if s.flushErr == nil {
+				s.flushErr = err
+			}
+		}
+		s.flushInflight = nil
+		close(job.done)
+		s.flushCond.Broadcast()
+		s.mu.Unlock()
+
+		if err == nil {
+			if cerr := s.scheduleCompaction(); cerr != nil {
+				s.mu.Lock()
+				if s.flushErr == nil {
+					s.flushErr = cerr
+				}
+				s.mu.Unlock()
+			}
+		}
+	}
+}
+
+// waitFrozenFlushes 等待后台 flusher 处理完所有已排队冻结表。
+func (s *lsmStore) waitFrozenFlushes() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(s.flushQueue) > 0 || s.flushInflight != nil {
+		s.flushCond.Wait()
+	}
+	return s.flushErr
 }
 
 // needsCompaction 检查是否有「层 × 键空间」的 SSTable 数超过阈值。
@@ -643,6 +810,12 @@ func (s *lsmStore) flushAll() error {
 // 注意必须按键空间分别计数：不同键空间共用一个层，若只看层文件总数，
 // 多个键空间各自未超阈值时会被误判为需要合并，合并却无事可做。
 func (s *lsmStore) needsCompaction() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.needsCompactionLocked()
+}
+
+func (s *lsmStore) needsCompactionLocked() bool {
 	for li := 0; li < len(lsmLevelSizes)-1 && li < len(s.levels); li++ {
 		limit := lsmLevelSizes[li]
 		if len(s.levels[li]) <= limit {
@@ -665,7 +838,55 @@ func (s *lsmStore) needsCompaction() bool {
 // 合并语义与真实 LSM 一致：同键取**较新**的一份（层号小的优先），
 // 因此合并不会丢数据；被合并的旧文件删除。
 func (s *lsmStore) compactOnce() (bool, error) {
-	for li := 0; li < len(lsmLevelSizes)-1 && li < len(s.levels); li++ {
+	s.compactMu.Lock()
+	defer s.compactMu.Unlock()
+
+	// 选文件 + 预留文件名序号只需短暂持锁；读旧文件、合并编码、写新文件
+	// 都在锁外进行，避免 compaction 阻塞前台 memtable 写入。
+	s.mu.Lock()
+	li, ks, merge, ok := s.pickCompactionLocked()
+	if !ok {
+		s.mu.Unlock()
+		return false, nil
+	}
+	name := fmt.Sprintf("sst-%d-l%d-%s-%06d.sst", s.gen, li+1, ks.String(), s.sstSeq)
+	s.sstSeq++
+	s.mu.Unlock()
+
+	r, err := s.mergeSSTs(li, ks, name, merge)
+	if err != nil {
+		return false, err
+	}
+
+	s.mu.Lock()
+	keep := make(map[*sstReader]bool, len(merge))
+	for _, old := range merge {
+		keep[old] = true
+	}
+	rest := make([]*sstReader, 0, len(s.levels[li]))
+	for _, old := range s.levels[li] {
+		if !keep[old] {
+			rest = append(rest, old)
+		}
+	}
+	s.levels[li] = rest
+	for len(s.levels) <= li+1 {
+		s.levels = append(s.levels, nil)
+	}
+	s.levels[li+1] = append(s.levels[li+1], r)
+	for _, old := range merge {
+		old.file.Close()
+		_ = os.Remove(old.st.path)
+	}
+	s.compactionCount++
+	s.mu.Unlock()
+	return true, nil
+}
+
+// pickCompactionLocked 选择第一组超阈值的（层，键空间）及其待合并文件。
+// 调用方持有 s.mu 写锁。
+func (s *lsmStore) pickCompactionLocked() (li int, ks Keyspace, merge []*sstReader, ok bool) {
+	for li = 0; li < len(lsmLevelSizes)-1 && li < len(s.levels); li++ {
 		limit := lsmLevelSizes[li]
 		if len(s.levels[li]) <= limit {
 			continue
@@ -674,24 +895,27 @@ func (s *lsmStore) compactOnce() (bool, error) {
 		for _, r := range s.levels[li] {
 			counts[r.st.ks]++
 		}
-		// 只合并**同一键空间**的文件。
-		//
-		// 不同键空间的文件混在一个层里（每个键空间各自刷盘，落到同一层），
-		// 若按层的前 N 个文件合并，会把别的键空间的文件一起搬走 ——
-		// 那些文件的数据会丢失（被跳过后仍被删除）。
-		//
-		// 因此这里按键空间分组，每个键空间各自合并。
+		// 只合并**同一键空间**的文件：不同键空间共用一层，按键空间分组。
 		for _, ks := range s.keyspacesInLevel(li) {
+			limit := lsmLevelSizes[li]
 			if counts[ks] <= limit {
 				continue
 			}
-			if err := s.compactLevelKS(li, ks); err != nil {
-				return false, err
+			excess := counts[ks] - limit
+			var picked []*sstReader
+			for _, r := range s.levels[li] {
+				if r.st.ks != ks {
+					continue
+				}
+				picked = append(picked, r)
+				if len(picked) == excess {
+					break
+				}
 			}
-			return true, nil
+			return li, ks, picked, true
 		}
 	}
-	return false, nil
+	return 0, 0, nil, false
 }
 
 // drainCompaction 连续执行合并，直到所有层都回到阈值内。
@@ -729,6 +953,12 @@ func (s *lsmStore) setCompactNotify(fn func()) { s.compactNotify = fn }
 
 // files 返回当前各层 SSTable 的相对文件名清单。
 func (s *lsmStore) files() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.filesLocked()
+}
+
+func (s *lsmStore) filesLocked() []string {
 	var files []string
 	for li := range s.levels {
 		for _, r := range s.levels[li] {
@@ -738,7 +968,7 @@ func (s *lsmStore) files() []string {
 	return files
 }
 
-// keyspacesInLevel 返回某层里出现的所有键空间。
+// keyspacesInLevel 返回某层里出现的所有键空间（调用方持有 s.mu）。
 func (s *lsmStore) keyspacesInLevel(li int) []Keyspace {
 	seen := map[Keyspace]bool{}
 	var out []Keyspace
@@ -751,38 +981,9 @@ func (s *lsmStore) keyspacesInLevel(li int) []Keyspace {
 	return out
 }
 
-// compactLevelKS 把第 li 层里属于键空间 ks 的文件合并到第 li+1 层。
-func (s *lsmStore) compactLevelKS(li int, ks Keyspace) error {
-	// 收集该键空间在第 li 层的文件。
-	var idxs []int
-	for i, r := range s.levels[li] {
-		if r.st.ks == ks {
-			idxs = append(idxs, i)
-		}
-	}
-	limit := lsmLevelSizes[li]
-	excess := len(idxs) - limit
-	if excess <= 0 {
-		return nil
-	}
-	// 取最早的 excess 个文件合并（先老后新）。
-	picked := idxs[:excess]
-	merge := make([]*sstReader, 0, len(picked))
-	keep := make([]bool, len(s.levels[li]))
-	for _, i := range picked {
-		keep[i] = true
-		merge = append(merge, s.levels[li][i])
-	}
-	// 先在副本上计算移除后的层内容，合并成功后才提交到 s.levels；
-	// 失败时保持原层不变，避免把文件从内存索引里丢掉（数据不可见）并陷入
-	// 每 30s 重试一次失败的循环。
-	var rest []*sstReader
-	for i, r := range s.levels[li] {
-		if !keep[i] {
-			rest = append(rest, r)
-		}
-	}
-
+// mergeSSTs 把同键空间的一组 SSTable 合并写成下一层的新文件。
+// 只读不可变文件，不修改 s 的结构，可在不持锁时调用。
+func (s *lsmStore) mergeSSTs(li int, ks Keyspace, name string, merge []*sstReader) (*sstReader, error) {
 	type kv struct {
 		key  []byte
 		doc  *Doc
@@ -792,18 +993,15 @@ func (s *lsmStore) compactLevelKS(li int, ks Keyspace) error {
 	// 倒序收集（新文件在后 → 同键时新文件先出现 → 去重保留新的）。
 	for fi := len(merge) - 1; fi >= 0; fi-- {
 		r := merge[fi]
-		if r.st.ks != ks {
-			continue
-		}
 		data, err := os.ReadFile(r.st.path)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		rest := data[:r.st.records]
 		for len(rest) > 0 {
 			_, k, doc, tomb, n, err := decodeSSTRecord(rest)
 			if err != nil {
-				return fmt.Errorf("catalog: decode %s for compaction: %w", r.st.path, err)
+				return nil, fmt.Errorf("catalog: decode %s for compaction: %w", r.st.path, err)
 			}
 			all = append(all, kv{key: k, doc: doc, tomb: tomb})
 			rest = rest[n:]
@@ -821,49 +1019,55 @@ func (s *lsmStore) compactLevelKS(li int, ks Keyspace) error {
 		}
 		dedup = append(dedup, e)
 	}
-	name := fmt.Sprintf("sst-%d-l%d-%s-%06d.sst", s.gen, li+1, ks.String(), s.sstSeq)
-	s.sstSeq++
 	w, err := newSSTWriterOpt(filepath.Join(s.dir, name), li+1, ks, s.cfg.NoBloom)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, e := range dedup {
 		if err := w.add(e.key, e.doc, e.tomb); err != nil {
 			w.abort()
-			return err
+			return nil, err
 		}
 	}
 	st, err := w.finish()
 	if err != nil {
 		w.abort()
-		return err
+		return nil, err
 	}
 	r, err := openSSTable(st.path, li+1)
 	if err != nil {
 		_ = os.Remove(st.path)
-		return err
+		return nil, err
 	}
-	// 合并产物就绪后才提交层变更并回收旧文件。
-	s.levels[li] = rest
-	s.levels[li+1] = append(s.levels[li+1], r)
-	for _, r := range merge {
-		r.file.Close()
-		_ = os.Remove(r.st.path)
-	}
-	s.compactionCount++
-	return nil
+	return r, nil
 }
 
 // Flush 把所有 memtable 刷盘，返回已持久化的文件清单。
+// 先等待后台 flusher 处理完已冻结的表，再把活跃 memtable 同步刷盘，
+// 最后触发一次 compaction 调度（有后台执行器时只发信号）。
 func (s *lsmStore) Flush() ([]string, error) {
-	if err := s.flushAll(); err != nil {
+	if err := s.waitFrozenFlushes(); err != nil {
 		return nil, err
 	}
-	return s.files(), nil
+	s.mu.Lock()
+	if err := s.flushAllLocked(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	s.mu.Unlock()
+	if err := s.scheduleCompaction(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	files := s.filesLocked()
+	s.mu.RUnlock()
+	return files, nil
 }
 
 // Recover 从磁盘恢复：按 MANIFEST 给出的文件清单加载 sstable。
 func (s *lsmStore) Recover(files []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	maxSSTSeq := -1
 	seen := map[string]struct{}{}
 	for _, name := range files {
@@ -911,6 +1115,8 @@ func (s *lsmStore) Recover(files []string) error {
 // 只能在句柄全部释放后调用（换代收尾）：被占用的文件删不掉，
 // 残留的旧代文件会污染下一代。
 func (s *lsmStore) purgeOldFiles() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return
@@ -980,8 +1186,12 @@ func (h *lsmKS) Get(key []byte) (*Doc, bool) {
 	start := time.Now()
 	defer func() { observeBackend("get", h.ks.String(), time.Since(start)) }()
 	s := h.store
-	if d, ok := s.mem(h.ks).Get(key); ok {
-		return d, true
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if m := s.mems[h.ks]; m != nil {
+		if d, ok := m.Get(key); ok {
+			return d, true
+		}
 	}
 	// 墓碑命中：键已被删除。
 	//
@@ -989,7 +1199,27 @@ func (h *lsmKS) Get(key []byte) (*Doc, bool) {
 	// 写入时通过「删除墓碑」来取消遮蔽（见 Upsert）。若某条路径漏了取消
 	// （例如墓碑已刷盘、而更新还在 memtable），就会出现「旧墓碑遮蔽新值」。
 	// 这里用 Seq 比较：墓碑的 Seq 小于候选值的 Seq 时，墓碑无效。
-	tomb, hasTomb := s.tomb(h.ks).Get(key)
+	var tomb *Doc
+	var hasTomb bool
+	if tb := s.tombs[h.ks]; tb != nil {
+		tomb, hasTomb = tb.Get(key)
+	}
+	// 已冻结但尚未发布为 SST 的表：从新到旧检查，保证 flush 期间数据可见。
+	frozen := s.frozen[h.ks]
+	for i := len(frozen) - 1; i >= 0; i-- {
+		ft := frozen[i]
+		if d, ok := ft.mem.Get(key); ok {
+			if hasTomb && tomb != nil && tomb.Seq > d.Seq {
+				return nil, false
+			}
+			return d, true
+		}
+		if td, ok := ft.tomb.Get(key); ok {
+			if !hasTomb || (td != nil && (tomb == nil || td.Seq > tomb.Seq)) {
+				tomb, hasTomb = td, true
+			}
+		}
+	}
 	for li := range s.levels {
 		// 同层内后写的文件更新，故倒序（新的先查）。
 		files := s.levels[li]
@@ -1081,34 +1311,42 @@ func (r *sstReader) readBlock(b sstBlock) ([]byte, error) {
 	return buf, nil
 }
 
-// Upsert 写入 memtable；超过阈值触发 flush。
+// Upsert 写入 memtable；超过阈值只冻结当前 memtable 并交给后台 flusher，
+// 写路径不等待 SST 编码与 fsync。
 func (h *lsmKS) Upsert(key []byte, doc *Doc) (*Doc, bool) {
 	start := time.Now()
-	defer func() { observeBackend("upsert", h.ks.String(), time.Since(start)) }()
 	s := h.store
+	s.mu.Lock()
 	m := s.mem(h.ks)
 	old, existed := m.Upsert(key, doc)
 	// 写入即取消该键的墓碑（重新写入的键不该被旧墓碑遮蔽）。
 	s.tomb(h.ks).Delete(key)
+	// upsert 只统计内存跳表修改成本；刷盘在后台 flusher 中单独记 op=flush。
+	upsertDur := time.Since(start)
 	if m.Len() >= lsmMemtableMax {
-		_ = s.flushKeyspace(h.ks)
+		s.freezeKeyspaceLocked(h.ks)
 	}
+	s.mu.Unlock()
+	observeBackend("upsert", h.ks.String(), upsertDur)
 	return old, existed
 }
 
 // Delete 删除：LSM 写墓碑而非物理删除。
 func (h *lsmKS) Delete(key []byte) (*Doc, bool) {
 	start := time.Now()
-	defer func() { observeBackend("delete", h.ks.String(), time.Since(start)) }()
 	s := h.store
+	s.mu.Lock()
 	m := s.mem(h.ks)
 	old, existed := m.Get(key)
 	m.Delete(key)
 	// 墓碑：键 → 带 Seq 的空 Doc（Seq 用于与更旧的值比较）。
 	s.tomb(h.ks).Upsert(key, &Doc{Seq: oldSeq(old)})
+	deleteDur := time.Since(start)
 	if m.Len()+s.tomb(h.ks).Len() >= lsmMemtableMax {
-		_ = s.flushKeyspace(h.ks)
+		s.freezeKeyspaceLocked(h.ks)
 	}
+	s.mu.Unlock()
+	observeBackend("delete", h.ks.String(), deleteDur)
 	return old, existed
 }
 
@@ -1125,7 +1363,15 @@ func (h *lsmKS) Len() int {
 	start := time.Now()
 	defer func() { observeBackend("len", h.ks.String(), time.Since(start)) }()
 	s := h.store
-	n := s.mem(h.ks).Len()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	if m := s.mems[h.ks]; m != nil {
+		n += m.Len()
+	}
+	for _, ft := range s.frozen[h.ks] {
+		n += ft.mem.Len()
+	}
 	for li := range s.levels {
 		for _, r := range s.levels[li] {
 			if r.st.ks == h.ks {
@@ -1136,29 +1382,40 @@ func (h *lsmKS) Len() int {
 	return n
 }
 
-// Seek 返回第一个 >= start 的迭代器（memtable 与多层 SSTable 归并）。
+// Seek 返回第一个 >= start 的迭代器（活跃 memtable、冻结表与多层 SSTable 归并）。
 func (h *lsmKS) Seek(start []byte) iterator {
 	t0 := time.Now()
 	defer func() { observeBackend("seek", h.ks.String(), time.Since(t0)) }()
 	s := h.store
 	it := &lsmIter{store: s, ks: h.ks, start: start}
-	// memtable 来源：最新。
-	it.memIter = s.mem(h.ks).Seek(start)
-	it.syncMem()
-	// 墓碑来源：与 memtable 同为最新层。
-	it.tombIter = s.tomb(h.ks).Seek(start)
-	it.syncTomb()
+	s.mu.RLock()
+	// 活跃 memtable/墓碑：最新层，order 最大。
+	if m := s.mems[h.ks]; m != nil {
+		it.addMemSrc(m, false, 1<<30, start)
+	}
+	if tb := s.tombs[h.ks]; tb != nil {
+		it.addMemSrc(tb, true, 1<<30, start)
+	}
+	// 已冻结但尚未发布为 SST 的表：越新的冻结表 order 越大。
+	order := (1 << 30) - 1
+	for i := len(s.frozen[h.ks]) - 1; i >= 0; i-- {
+		ft := s.frozen[h.ks][i]
+		it.addMemSrc(ft.mem, false, order, start)
+		it.addMemSrc(ft.tomb, true, order, start)
+		order--
+	}
 	// 各 SSTable 来源：层号越小越新。
-	order := 0
+	ord := 0
 	for li := range s.levels {
 		for _, r := range s.levels[li] {
 			if r.st.ks != h.ks {
 				continue
 			}
-			it.srcs = append(it.srcs, lsmSrc{r: r, level: li, order: order})
-			order++
+			it.srcs = append(it.srcs, lsmSrc{r: r, level: li, order: ord})
+			ord++
 		}
 	}
+	s.mu.RUnlock()
 	// 定位每个 SSTable 来源的起始记录。
 	for i := range it.srcs {
 		it.srcs[i].init(start)
@@ -1167,24 +1424,42 @@ func (h *lsmKS) Seek(start []byte) iterator {
 	return it
 }
 
-// lsmIter 是跨 memtable 与多层 SSTable 的归并迭代器。
+// lsmMemSrc 是内存表来源（活跃或冻结 memtable / 墓碑表）。
+type lsmMemSrc struct {
+	iter  iterator
+	key   []byte
+	tomb  bool
+	order int
+	cand  lsmCand
+}
+
+func (m *lsmMemSrc) sync() {
+	if m.iter != nil && m.iter.Valid() {
+		m.key = m.iter.Key()
+		return
+	}
+	m.key = nil
+}
+
+func (it *lsmIter) addMemSrc(m *omap, tomb bool, order int, start []byte) {
+	src := lsmMemSrc{iter: m.Seek(start), tomb: tomb, order: order}
+	src.sync()
+	it.memSrcs = append(it.memSrcs, src)
+}
+
+// lsmIter 是跨内存表与多层 SSTable 的归并迭代器。
 //
-// 归并规则：键最小者胜出；同键时层号小（更新）者优先。
+// 归并规则：键最小者胜出；同键时层号小（更新）者优先，
+// 同一层内 order 大（更新）者优先，墓碑优先于同键普通值。
 // 墓碑条目胜出时该键被跳过（键已删除，不应出现在结果里）。
 type lsmIter struct {
-	store    *lsmStore
-	ks       Keyspace
-	memIter  iterator
-	memKey   []byte
-	tombIter iterator
-	tombKey  []byte
-	srcs     []lsmSrc
-	start    []byte
-	cur      *lsmCand
-	done     bool
-	// 复用 memtable/墓碑候选，避免每次 Next 都分配。
-	memCand  lsmCand
-	tombCand lsmCand
+	store   *lsmStore
+	ks      Keyspace
+	memSrcs []lsmMemSrc
+	srcs    []lsmSrc
+	start   []byte
+	cur     *lsmCand
+	done    bool
 }
 
 // lsmSrc 是单个 SSTable 来源的游标：缓存当前块的字节与解码位置。
@@ -1243,24 +1518,6 @@ func (it *lsmIter) Doc() *Doc {
 // Release 释放迭代器。
 func (it *lsmIter) Release() { it.done = true; it.cur = nil }
 
-// syncMem 同步 memtable 迭代器的当前位置。
-func (it *lsmIter) syncMem() {
-	if it.memIter != nil && it.memIter.Valid() {
-		it.memKey = it.memIter.Key()
-		return
-	}
-	it.memKey = nil
-}
-
-// syncTomb 同步墓碑表迭代器的当前位置。
-func (it *lsmIter) syncTomb() {
-	if it.tombIter != nil && it.tombIter.Valid() {
-		it.tombKey = it.tombIter.Key()
-		return
-	}
-	it.tombKey = nil
-}
-
 // advance 选出下一个应返回的记录并推进各来源。
 //
 // 墓碑胜出时跳过该键继续找下一条（被删除的键不出现在结果里）。
@@ -1287,51 +1544,52 @@ func (it *lsmIter) advance() {
 // pick 从各来源选出当前应返回的候选。
 func (it *lsmIter) pick() *lsmCand {
 	var best *lsmCand
-	// memtable 候选（最新，层号 -1）。
-	if it.memIter != nil && it.memIter.Valid() && it.memKey != nil {
-		it.memCand = lsmCand{key: it.memKey, doc: it.memIter.Doc(), level: -1, order: 1 << 30}
-		best = &it.memCand
-	}
-	// 墓碑表候选（与 memtable 同层，墓碑优先于同键的普通值）。
-	if it.tombIter != nil && it.tombIter.Valid() && it.tombKey != nil {
-		it.tombCand = lsmCand{key: it.tombKey, doc: it.tombIter.Doc(), tomb: true, level: -1, order: 1 << 30}
-		c := &it.tombCand
-		if best == nil || compareBytes(c.key, best.key) < 0 ||
-			(compareBytes(c.key, best.key) == 0 && c.tomb) {
-			best = c
+	for i := range it.memSrcs {
+		src := &it.memSrcs[i]
+		if src.key == nil {
+			continue
+		}
+		src.cand = lsmCand{key: src.key, doc: src.iter.Doc(), tomb: src.tomb, level: -1, order: src.order}
+		if betterCand(&src.cand, best) {
+			best = &src.cand
 		}
 	}
 	for i := range it.srcs {
 		c := it.srcs[i].cur
-		if c == nil {
-			continue
-		}
-		if best == nil {
+		if c != nil && betterCand(c, best) {
 			best = c
-			continue
-		}
-		cmp := compareBytes(c.key, best.key)
-		if cmp < 0 {
-			best = c
-		} else if cmp == 0 {
-			// 同键：层号小（更新）者优先；同层后写者覆盖先写者。
-			if c.level < best.level || (c.level == best.level && c.order > best.order) {
-				best = c
-			}
 		}
 	}
 	return best
 }
 
+// betterCand 判断 c 是否应优先于 best：键小者胜；同键时更新层/更新来源优先，
+// 同一层内墓碑优先于普通值。
+func betterCand(c, best *lsmCand) bool {
+	if best == nil {
+		return true
+	}
+	cmp := compareBytes(c.key, best.key)
+	if cmp != 0 {
+		return cmp < 0
+	}
+	if c.level != best.level {
+		return c.level < best.level
+	}
+	if c.order != best.order {
+		return c.order > best.order
+	}
+	return c.tomb && !best.tomb
+}
+
 // consume 消费掉所有来源中等于 key 的条目。
 func (it *lsmIter) consume(key []byte) {
-	if it.memIter != nil && it.memIter.Valid() && it.memKey != nil && compareBytes(it.memKey, key) == 0 {
-		it.memIter.Next()
-		it.syncMem()
-	}
-	if it.tombIter != nil && it.tombIter.Valid() && it.tombKey != nil && compareBytes(it.tombKey, key) == 0 {
-		it.tombIter.Next()
-		it.syncTomb()
+	for i := range it.memSrcs {
+		src := &it.memSrcs[i]
+		if src.key != nil && compareBytes(src.key, key) == 0 {
+			src.iter.Next()
+			src.sync()
+		}
 	}
 	for i := range it.srcs {
 		c := it.srcs[i].cur

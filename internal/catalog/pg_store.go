@@ -40,6 +40,8 @@ type pgStore struct {
 
 	// pendingSeq 是当前事务提交时要一并持久化的 applied_seq。
 	pendingSeq uint64
+	// batchWrites 是当前事务里执行的 kv 写入语句数，用于把提交成本摊到每次写入。
+	batchWrites uint64
 }
 
 type pgQuerier interface {
@@ -65,6 +67,7 @@ func (s *pgStore) BeginBatch() error {
 		return err
 	}
 	s.tx = tx
+	s.batchWrites = 0
 	return nil
 }
 
@@ -74,6 +77,7 @@ func (s *pgStore) CommitBatch() error {
 		return nil
 	}
 	tx := s.tx
+	start := time.Now()
 	if s.pendingSeq > 0 {
 		if _, err := tx.Exec(context.Background(), `INSERT INTO catalog_meta (id, applied_seq) VALUES (1, $1)
 			ON CONFLICT (id) DO UPDATE SET applied_seq = EXCLUDED.applied_seq`, int64(s.pendingSeq)); err != nil {
@@ -81,7 +85,16 @@ func (s *pgStore) CommitBatch() error {
 		}
 	}
 	s.tx = nil
-	return tx.Commit(context.Background())
+	if err := tx.Commit(context.Background()); err != nil {
+		return err
+	}
+	// 事务提交（含 catalog_meta 更新与 WAL fsync）才是 PG 写 B+tree 的持久化成本，
+	// 之前只统计单条 SQL，提交耗时完全漏记。按 op=commit 单独观测，并记录本次
+	// 提交包含的 kv 写入数，便于计算「每次写入分摊的提交/fsync 成本」。
+	writes := s.batchWrites
+	s.batchWrites = 0
+	pgObserveCommit(time.Since(start), writes)
+	return nil
 }
 
 func (s *pgStore) LoadAppliedSeq() (uint64, error) {
@@ -166,6 +179,17 @@ func pgObserve(op, ks string, dbMs float64, extra time.Duration) {
 	metrics.Observe("catalog_backend", map[string]string{"op": op, "ks": ks}, d)
 }
 
+// pgObserveCommit 记录一次事务提交（含 COMMIT 的 WAL flush/fsync）耗时，
+// 并把本批 kv 写入数作为计数器一并上报，避免用大事务批把 fsync 摊薄后
+// 只看到单条 SQL 的执行时间。
+func pgObserveCommit(d time.Duration, writes uint64) {
+	tags := map[string]string{"op": "commit", "ks": "all"}
+	metrics.Observe("catalog_backend", tags, d)
+	if writes > 0 {
+		metrics.Add("catalog_backend", tags, "writes", writes)
+	}
+}
+
 type pgKS struct {
 	store *pgStore
 	ks    Keyspace
@@ -220,6 +244,9 @@ SELECT (SELECT v FROM old LIMIT 1),
        CAST(EXTRACT(EPOCH FROM (clock_timestamp() - (SELECT ts FROM t0))) * 1000.0 AS float8)`
 
 func (h *pgKS) Upsert(key []byte, doc *Doc) (*Doc, bool) {
+	if h.store.tx != nil {
+		h.store.batchWrites++
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var oldRaw []byte
@@ -257,6 +284,9 @@ SELECT (SELECT v FROM del LIMIT 1),
        CAST(EXTRACT(EPOCH FROM (clock_timestamp() - (SELECT ts FROM t0))) * 1000.0 AS float8)`
 
 func (h *pgKS) Delete(key []byte) (*Doc, bool) {
+	if h.store.tx != nil {
+		h.store.batchWrites++
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var oldRaw []byte

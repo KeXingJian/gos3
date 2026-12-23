@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 )
@@ -97,4 +98,46 @@ func TestLSMCompactionSyncFallbackWithoutExecutor(t *testing.T) {
 		t.Fatalf("L1 files = %d, want 1 after compaction", n)
 	}
 	assertAllKeysReadable(t, st, lsmLevelSizes[0]+1)
+}
+
+// TestLSMAsyncFlushKeepsDataVisible 验证达到阈值后后台异步 flush 期间，
+// Get/Seek 仍能读到已冻结但尚未发布为 L0 SSTable 的键，且最终文件落盘。
+func TestLSMAsyncFlushKeepsDataVisible(t *testing.T) {
+	raw, err := newLSMStore(Config{Dir: t.TempDir(), Gen: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	st := raw.(*lsmStore)
+	h := st.ks(KeyPrimary)
+	for i := 0; i < lsmMemtableMax; i++ {
+		key := fmt.Sprintf("k%05d", i)
+		d := mkDoc("b", key, "v1", uint64(i+1))
+		h.Upsert([]byte(key), &d)
+	}
+	// 达到阈值后当前 memtable 已冻结并交给后台 flusher；立即点查/扫描都必须可见。
+	for _, i := range []int{0, lsmMemtableMax / 2, lsmMemtableMax - 1} {
+		key := fmt.Sprintf("k%05d", i)
+		if d, ok := h.Get([]byte(key)); !ok || d.Key != key {
+			t.Fatalf("key %s missing during async flush: ok=%v doc=%v", key, ok, d)
+		}
+	}
+	it := h.Seek([]byte("k00000"))
+	if !it.Valid() || !bytes.HasPrefix(it.Key(), []byte("k00000")) {
+		t.Fatalf("seek missing first key during async flush")
+	}
+	it.Release()
+
+	if err := st.waitFrozenFlushes(); err != nil {
+		t.Fatalf("wait frozen flushes: %v", err)
+	}
+	if n := len(st.levels[0]); n != 1 {
+		t.Fatalf("L0 files = %d, want 1", n)
+	}
+	for _, i := range []int{0, lsmMemtableMax / 2, lsmMemtableMax - 1} {
+		key := fmt.Sprintf("k%05d", i)
+		if _, ok := h.Get([]byte(key)); !ok {
+			t.Fatalf("key %s missing after async flush", key)
+		}
+	}
 }

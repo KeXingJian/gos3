@@ -233,6 +233,7 @@ func (e *Engine) applyEvents(evs []Event) {
 	if len(evs) == 0 {
 		return
 	}
+	batchStart := time.Now()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	b, _ := e.store.(batchStore)
@@ -245,7 +246,14 @@ func (e *Engine) applyEvents(evs []Event) {
 			started = false
 		}
 	}
-	defer commit()
+	defer func() {
+		commit()
+		// apply_batch 覆盖「整批 apply + 事务提交」：PG 的 CommitBatch（含 WAL fsync）
+		// 之前不计入任何 apply/upsert 指标；配合 events 计数可算每事件的真实写成本。
+		tags := map[string]string{"op": "apply_batch"}
+		metrics.Observe("gos3_catalog", tags, time.Since(batchStart))
+		metrics.Add("gos3_catalog", tags, "events", uint64(len(evs)))
+	}()
 	for _, ev := range evs {
 		needSnap := e.cfg.SnapDocs > 0 && e.walDocs+1 >= e.cfg.SnapDocs
 		if needSnap {

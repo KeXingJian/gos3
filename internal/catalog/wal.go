@@ -170,13 +170,15 @@ func (w *Wal) CurNum() int {
 // Append 追加一条记录到当前段缓冲，**不保证落盘**。
 func (w *Wal) Append(seq uint64, ev Event) error {
 	w.mu.Lock()
+	// 封口期间 syncLocked 可能在等正在进行的 fsync，会临时释放 w.mu；
+	// 此时 Append 不能直接失败（PUT 写路径已与 e.mu 解耦，快照封口与写入
+	// 并发是常态），应等封口切到新段后继续写入。
+	for w.sealing && !w.closed {
+		w.cond.Wait()
+	}
 	if w.f == nil || w.closed {
 		w.mu.Unlock()
 		return errWalClosed
-	}
-	if w.sealing {
-		w.mu.Unlock()
-		return errWalSealing
 	}
 	rec := appendWALRecord(nil, seq, ev.Op, &ev.Doc)
 	if _, err := w.w.Write(rec); err != nil {

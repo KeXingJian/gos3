@@ -12,3 +12,11 @@ import (
 func observeBackend(op, ks string, d time.Duration) {
 	metrics.Observe("catalog_backend", map[string]string{"op": op, "ks": ks}, d)
 }
+
+// addBackendCount 给同一 backend series 附带计数（如 flush/commit 分摊的写入数）。
+func addBackendCount(op, ks, field string, n uint64) {
+	if n == 0 {
+		return
+	}
+	metrics.Add("catalog_backend", map[string]string{"op": op, "ks": ks}, field, n)
+}
