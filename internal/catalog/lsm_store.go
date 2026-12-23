@@ -114,7 +114,9 @@ type sstWriter struct {
 
 // newSSTWriterOpt 创建 sstable 写入器，可选择不写布隆过滤器（消融实验用）。
 func newSSTWriterOpt(path string, level int, ks Keyspace, noBloom bool) (*sstWriter, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	// O_EXCL：文件名由 gen/层级/键空间/sstSeq 唯一确定，已存在说明 sstSeq
+	// 恢复有误或发生命名冲突；绝不允许覆盖已加载的旧 SSTable（会读出截断记录）。
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, err
 	}
@@ -771,14 +773,15 @@ func (s *lsmStore) compactLevelKS(li int, ks Keyspace) error {
 		keep[i] = true
 		merge = append(merge, s.levels[li][i])
 	}
-	// 从层里移除被合并的文件。
+	// 先在副本上计算移除后的层内容，合并成功后才提交到 s.levels；
+	// 失败时保持原层不变，避免把文件从内存索引里丢掉（数据不可见）并陷入
+	// 每 30s 重试一次失败的循环。
 	var rest []*sstReader
 	for i, r := range s.levels[li] {
 		if !keep[i] {
 			rest = append(rest, r)
 		}
 	}
-	s.levels[li] = rest
 
 	type kv struct {
 		key  []byte
@@ -800,7 +803,7 @@ func (s *lsmStore) compactLevelKS(li int, ks Keyspace) error {
 		for len(rest) > 0 {
 			_, k, doc, tomb, n, err := decodeSSTRecord(rest)
 			if err != nil {
-				return err
+				return fmt.Errorf("catalog: decode %s for compaction: %w", r.st.path, err)
 			}
 			all = append(all, kv{key: k, doc: doc, tomb: tomb})
 			rest = rest[n:]
@@ -837,8 +840,11 @@ func (s *lsmStore) compactLevelKS(li int, ks Keyspace) error {
 	}
 	r, err := openSSTable(st.path, li+1)
 	if err != nil {
+		_ = os.Remove(st.path)
 		return err
 	}
+	// 合并产物就绪后才提交层变更并回收旧文件。
+	s.levels[li] = rest
 	s.levels[li+1] = append(s.levels[li+1], r)
 	for _, r := range merge {
 		r.file.Close()
@@ -858,6 +864,7 @@ func (s *lsmStore) Flush() ([]string, error) {
 
 // Recover 从磁盘恢复：按 MANIFEST 给出的文件清单加载 sstable。
 func (s *lsmStore) Recover(files []string) error {
+	maxSSTSeq := -1
 	seen := map[string]struct{}{}
 	for _, name := range files {
 		if !strings.HasPrefix(name, "sst-") || !strings.HasSuffix(name, ".sst") {
@@ -877,6 +884,13 @@ func (s *lsmStore) Recover(files []string) error {
 		if err != nil {
 			return err
 		}
+		// 恢复 sstSeq：新进程必须从已存在文件名最大序号之后继续编号，
+		// 否则首次 flush/compaction 会覆盖恢复出来的旧 SSTable 文件。
+		if seqStr := strings.TrimSuffix(parts[len(parts)-1], ".sst"); seqStr != "" {
+			if seq, err := strconv.Atoi(seqStr); err == nil && seq > maxSSTSeq {
+				maxSSTSeq = seq
+			}
+		}
 		r, err := openSSTable(filepath.Join(s.dir, name), level)
 		if err != nil {
 			return err
@@ -885,6 +899,9 @@ func (s *lsmStore) Recover(files []string) error {
 			s.levels = append(s.levels, nil)
 		}
 		s.levels[level] = append(s.levels[level], r)
+	}
+	if maxSSTSeq+1 > s.sstSeq {
+		s.sstSeq = maxSSTSeq + 1
 	}
 	return nil
 }
@@ -1138,16 +1155,13 @@ func (h *lsmKS) Seek(start []byte) iterator {
 			if r.st.ks != h.ks {
 				continue
 			}
-			it.readers = append(it.readers, r)
-			it.curs = append(it.curs, nil)
-			it.levels = append(it.levels, li)
-			it.orders = append(it.orders, order)
+			it.srcs = append(it.srcs, lsmSrc{r: r, level: li, order: order})
 			order++
 		}
 	}
 	// 定位每个 SSTable 来源的起始记录。
-	for i := range it.readers {
-		it.step(i)
+	for i := range it.srcs {
+		it.srcs[i].init(start)
 	}
 	it.advance()
 	return it
@@ -1164,12 +1178,28 @@ type lsmIter struct {
 	memKey   []byte
 	tombIter iterator
 	tombKey  []byte
-	readers  []*sstReader
-	curs     []*lsmCand
-	levels   []int
-	orders   []int
+	srcs     []lsmSrc
 	start    []byte
 	cur      *lsmCand
+	done     bool
+	// 复用 memtable/墓碑候选，避免每次 Next 都分配。
+	memCand  lsmCand
+	tombCand lsmCand
+}
+
+// lsmSrc 是单个 SSTable 来源的游标：缓存当前块的字节与解码位置。
+//
+// 每次 Next 都重新 ReadAt 当前块、并从块首重新解码到目标记录的话，
+// 扫描 N 条记录会退化成 O(N * 块内条目) 的解码 + N 次系统调用；
+// 这里把当前块和解码偏移保存在游标里，顺序前进时每条记录只解码一次。
+type lsmSrc struct {
+	r        *sstReader
+	level    int
+	order    int
+	cur      *lsmCand
+	blockIdx int
+	block    []byte
+	pos      int
 	done     bool
 }
 
@@ -1259,18 +1289,20 @@ func (it *lsmIter) pick() *lsmCand {
 	var best *lsmCand
 	// memtable 候选（最新，层号 -1）。
 	if it.memIter != nil && it.memIter.Valid() && it.memKey != nil {
-		best = &lsmCand{key: it.memKey, doc: it.memIter.Doc(), level: -1, order: 1 << 30}
+		it.memCand = lsmCand{key: it.memKey, doc: it.memIter.Doc(), level: -1, order: 1 << 30}
+		best = &it.memCand
 	}
 	// 墓碑表候选（与 memtable 同层，墓碑优先于同键的普通值）。
 	if it.tombIter != nil && it.tombIter.Valid() && it.tombKey != nil {
-		c := &lsmCand{key: it.tombKey, doc: it.tombIter.Doc(), tomb: true, level: -1, order: 1 << 30}
+		it.tombCand = lsmCand{key: it.tombKey, doc: it.tombIter.Doc(), tomb: true, level: -1, order: 1 << 30}
+		c := &it.tombCand
 		if best == nil || compareBytes(c.key, best.key) < 0 ||
 			(compareBytes(c.key, best.key) == 0 && c.tomb) {
 			best = c
 		}
 	}
-	for i := range it.curs {
-		c := it.curs[i]
+	for i := range it.srcs {
+		c := it.srcs[i].cur
 		if c == nil {
 			continue
 		}
@@ -1301,63 +1333,81 @@ func (it *lsmIter) consume(key []byte) {
 		it.tombIter.Next()
 		it.syncTomb()
 	}
-	for i := range it.curs {
-		if it.curs[i] != nil && compareBytes(it.curs[i].key, key) == 0 {
-			it.step(i)
+	for i := range it.srcs {
+		c := it.srcs[i].cur
+		if c != nil && compareBytes(c.key, key) == 0 {
+			it.srcs[i].advance(key, true)
 		}
 	}
 }
 
-// step 推进第 i 个来源到下一条记录。
-//
-// 首次调用（it.curs[i] == nil）时定位到第一个 >= start 的记录；
-// 后续调用则定位到第一个 > 当前键的记录。
-//
-// 关键：用**块索引二分**直接跳到目标块。
-// 从第 0 块开始逐块扫过去，等于每次 Seek 都要把整个文件读一遍 ——
-// 而 Seek 在写路径上每次 apply 都会调（clearLatest），
-// 那样单次 apply 的成本就是 O(文件大小)，完全不可接受。
-func (it *lsmIter) step(i int) {
-	r := it.readers[i]
-	// 起始块：用块索引定位第一个「块首键 >= 目标键」的块。
-	var target []byte
-	if it.curs[i] != nil {
-		target = it.curs[i].key
-	} else {
-		target = it.start
+// init 定位到第一个 >= start 的记录：按块索引二分找到起始块后读取一次。
+func (s *lsmSrc) init(start []byte) {
+	// 起点已经超过文件最大键，整个文件无需参与归并。
+	if start != nil && s.r.st.maxKey != nil && compareBytes(start, s.r.st.maxKey) > 0 {
+		s.done = true
+		return
 	}
-	bi := r.findBlock(target)
+	bi := s.r.findBlock(start)
 	if bi < 0 {
 		bi = 0
 	}
-	for j := bi; j < len(r.st.blocks); j++ {
-		data, err := r.readBlock(r.st.blocks[j])
-		if err != nil {
-			it.curs[i] = nil
-			return
-		}
-		rest := data
-		for len(rest) > 0 {
-			_, k, doc, tomb, n, err := decodeSSTRecord(rest)
-			if err != nil {
-				it.curs[i] = nil
+	if !s.loadBlock(bi) {
+		return
+	}
+	s.advance(start, false)
+}
+
+// loadBlock 把第 bi 块读入游标缓存；失败或越界即标记来源耗尽。
+func (s *lsmSrc) loadBlock(bi int) bool {
+	if bi < 0 || bi >= len(s.r.st.blocks) {
+		s.done = true
+		s.cur = nil
+		return false
+	}
+	data, err := s.r.readBlock(s.r.st.blocks[bi])
+	if err != nil {
+		s.done = true
+		s.cur = nil
+		return false
+	}
+	s.blockIdx = bi
+	s.block = data
+	s.pos = 0
+	return true
+}
+
+// advance 从当前块位置解码下一条满足 (minKey, strict) 的记录。
+//
+// strict=false 时取 >= minKey 的第一条（初始化 Seek）；
+// strict=true 时取 > minKey 的第一条（消费当前键后前进）。
+// 当前块读完后按块号顺序加载下一块，不再回退或重复解码。
+func (s *lsmSrc) advance(minKey []byte, strict bool) {
+	if s.done {
+		return
+	}
+	for {
+		if s.pos >= len(s.block) {
+			if !s.loadBlock(s.blockIdx + 1) {
 				return
 			}
-			// 跳过已消费的键（<= 当前键）。
-			if it.curs[i] != nil && compareBytes(k, it.curs[i].key) <= 0 {
-				rest = rest[n:]
-				continue
-			}
-			// 跳过 start 之前的键。
-			if compareBytes(k, it.start) < 0 {
-				rest = rest[n:]
-				continue
-			}
-			it.curs[i] = &lsmCand{key: k, doc: doc, tomb: tomb, level: it.levels[i], order: it.orders[i]}
+		}
+		_, k, doc, tomb, n, err := decodeSSTRecord(s.block[s.pos:])
+		if err != nil || n <= 0 {
+			s.done = true
+			s.cur = nil
 			return
 		}
+		s.pos += n
+		if minKey != nil {
+			cmp := compareBytes(k, minKey)
+			if cmp < 0 || (strict && cmp == 0) {
+				continue
+			}
+		}
+		s.cur = &lsmCand{key: k, doc: doc, tomb: tomb, level: s.level, order: s.order}
+		return
 	}
-	it.curs[i] = nil
 }
 
 // compareBytes 比较两个字节序切片。

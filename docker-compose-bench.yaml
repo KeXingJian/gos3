@@ -35,7 +35,7 @@ services:
       GOMEMLIMIT: 256MiB
       GOGC: 50
     volumes:
-      - .influxdb-bench-data:/var/lib/influxdb2
+      - D:/.warehouse/db/.influxdb-bench-data:/var/lib/influxdb2
       - ./scripts/influx/init-buckets.sh:/docker-entrypoint-initdb.d/init-buckets.sh:ro
       - ./scripts/influx:/scripts/influx:ro
     deploy:
@@ -93,7 +93,7 @@ services:
       - -c
       - unix_socket_directories=/var/run/postgresql
     volumes:
-      - ./.bench-pg-data:/var/lib/postgresql/data
+      - D:/.warehouse/db/.bench-pg-data:/var/lib/postgresql/data
       - pg-socket:/var/run/postgresql
     deploy:
       resources:
@@ -126,6 +126,8 @@ services:
       - -metrics-round
       - "${BENCH_ROUND:-r1}"
       - /data
+    ports:
+      - "19000:9000"
     environment:
       GOS3_ROOT_USER: minioadmin
       GOS3_ROOT_PASSWORD: minioadmin
@@ -137,7 +139,7 @@ services:
       influxdb:
         condition: service_healthy
     volumes:
-      - .bench-lsm-data:/data
+      - D:/.warehouse/db/.bench-lsm-data:/data
     deploy:
       resources:
         limits:
@@ -172,6 +174,8 @@ services:
       - -metrics-round
       - "${BENCH_ROUND:-r1}"
       - /data
+    ports:
+      - "19002:9000"
     environment:
       GOS3_ROOT_USER: minioadmin
       GOS3_ROOT_PASSWORD: minioadmin
@@ -185,7 +189,7 @@ services:
       postgres:
         condition: service_healthy
     volumes:
-      - .bench-btree-data:/data
+      - D:/.warehouse/db/.bench-btree-data:/data
       - pg-socket:/var/run/postgresql
     deploy:
       resources:
@@ -225,7 +229,7 @@ services:
       - -bucket
       - ${BENCH_BUCKET:-bench}
       - -count
-      - "${BENCH_COUNT:-50000}"
+      - "${BENCH_COUNT:-100000}"
       - -concurrency
       - "${BENCH_CONCURRENCY:-16}"
       - -duration
@@ -269,7 +273,7 @@ services:
       - -bucket
       - ${BENCH_BUCKET:-bench}
       - -count
-      - "${BENCH_COUNT:-5000}"
+      - "${BENCH_COUNT:-100000}"
       - -concurrency
       - "${BENCH_CONCURRENCY:-16}"
       - -duration

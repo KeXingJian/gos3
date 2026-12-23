@@ -100,8 +100,12 @@ type Engine struct {
 	engine  string // lsm | btree，仅用于状态展示与指标 tag 一致性
 	snaps   uint64 // 快照轮转次数（只增计数）
 
-	// mu 保护 ix/gen/seq/wal：写路径（Append/Rebuild）拿写锁，查询/Status 拿读锁。
+	// mu 保护 ix/gen/wal：apply 持写锁，查询/Status 拿读锁。
+	// Append 不再拿这把锁，避免索引侧的长耗时操作（快照/compaction/flush）
+	// 阻塞 PUT 写路径；seq 与 WAL 追加由 seqMu/writeGate 串行化。
 	mu sync.RWMutex
+	// seqMu 保护 seq 的分配与 WAL 追加顺序（Append 与 drainApply/AppendSync）。
+	seqMu sync.Mutex
 	// writeGate 是写路径闸门（二值信号量）：Append 持它完成「分配 seq →
 	// 写 WAL 缓冲 → 入队」，但不覆盖之后的 fsync 等待，否则并发写无法组提交。
 	// fullRebuild/Close 持它来原子地关闭写路径。
@@ -171,6 +175,9 @@ func NewEngine(cfg Config, rebuild RebuildFunc) (*Engine, error) {
 	if err := e.recover(); err != nil {
 		return nil, err
 	}
+	// 声明 changelog 消费游标：段数上限裁剪只能删除已消费的段，
+	// 否则高写入速率下会删掉未对账记录，导致游标 gap 反复触发全量扫描。
+	e.protectChangeLog(e.reconState.ChangeSeq)
 	go e.syncLoop()
 	go e.applyLoop()
 	go e.compactLoop()
@@ -661,6 +668,9 @@ func (e *Engine) fullRebuild() error {
 	}); err != nil {
 		return err
 	}
+	// 全量重建以 sidecar 为真相，游标已校准到日志末尾：回收已消费的变更日志段。
+	e.protectChangeLog(reconState.ChangeSeq)
+	e.truncateChangeLog(reconState.ChangeSeq)
 	// MANIFEST 已切到新代：旧快照不再被任何路径引用，可以回收。
 	// 必须在新 MANIFEST 原子切换之后删，否则崩溃窗口里旧 MANIFEST 会指向已删文件。
 	if err := pruneSnapshots(e.dir, fmt.Sprintf("snap-%d.sst", newGen)); err != nil {
@@ -683,7 +693,9 @@ func (e *Engine) fullRebuild() error {
 	e.store = st
 	e.ix = ix
 	e.gen = newGen
+	e.seqMu.Lock()
 	e.seq = maxSeq
+	e.seqMu.Unlock()
 	e.walDocs = 0
 	e.reconState = reconState
 	return nil
@@ -704,25 +716,56 @@ func (e *Engine) changeLogSeq() uint64 {
 	return cl.Seq()
 }
 
+// protectChangeLog 告知变更日志当前已消费到的游标，防止自动裁剪删除未消费段。
+func (e *Engine) protectChangeLog(seq uint64) {
+	src, ok := e.src.(ReconcileSource)
+	if !ok {
+		return
+	}
+	cl := src.Changes()
+	if cl == nil {
+		return
+	}
+	cl.RetainFrom(seq)
+}
+
+// truncateChangeLog 回收 Catalog 已消费的变更日志段（派生数据，失败只告警）。
+func (e *Engine) truncateChangeLog(seq uint64) {
+	if seq == 0 {
+		return
+	}
+	src, ok := e.src.(ReconcileSource)
+	if !ok {
+		return
+	}
+	cl := src.Changes()
+	if cl == nil {
+		return
+	}
+	if err := cl.TruncateBefore(seq); err != nil {
+		e.log.Warn("catalog: truncate changelog", "seq", seq, "err", err)
+	}
+}
+
 func (e *Engine) Append(ev Event) error {
 	// 写路径闸门：覆盖「分配 seq → 写 WAL 缓冲 → 入队」整段，
 	// 使 fullRebuild 能原子地关闭写路径（见 writeGate 注释）。
 	// fsync 等待放在闸门之外，让并发写请求能在 WAL 层合并成一次 fsync。
 	e.writeGate.Lock()
 
-	e.mu.Lock()
+	e.seqMu.Lock()
 	e.seq++
 	ev.Doc.Seq = e.seq
 	seq := e.seq
 	// 只写 WAL 缓冲，不在这里等 fsync；持久化屏障在锁外由 WaitDurable 完成。
 	if err := e.wal.Append(seq, ev); err != nil {
-		e.mu.Unlock()
+		e.seqMu.Unlock()
 		e.writeGate.Unlock()
 		return err
 	}
 	wal := e.wal
 	e.appendWG.Add(1)
-	e.mu.Unlock()
+	e.seqMu.Unlock()
 
 	// 入队必须仍在闸门内：保证 apply 顺序 = seq 顺序。
 	// 不能放进 e.mu 里 —— applyQ 满时 applier 还要拿 e.mu，会互相等待。
@@ -741,7 +784,10 @@ func (e *Engine) AppendSync(ev Event) error {
 	if err := e.Append(ev); err != nil {
 		return err
 	}
-	e.WaitApplied(e.seq)
+	e.seqMu.Lock()
+	seq := e.seq
+	e.seqMu.Unlock()
+	e.WaitApplied(seq)
 	return nil
 }
 
@@ -864,8 +910,10 @@ func (e *Engine) Rebuild() error {
 // 待 apply 的事件，直接返回。
 func (e *Engine) drainApply() {
 	for {
-		e.mu.RLock()
+		e.seqMu.Lock()
 		allocated := e.seq
+		e.seqMu.Unlock()
+		e.mu.RLock()
 		applied := uint64(0)
 		if e.ix != nil {
 			applied = e.ix.appliedSeq

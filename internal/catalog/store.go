@@ -66,6 +66,7 @@ func New(st store.Store, cfg Config, log *slog.Logger) (*Indexed, error) {
 		return nil, err
 	}
 	eng.src = st
+	eng.protectChangeLog(eng.reconState.ChangeSeq)
 	indexed := NewIndexed(st, eng, 0, log)
 	interval := cfg.ReconcileInterval
 	if interval <= 0 {
