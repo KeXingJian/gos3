@@ -21,3 +21,4 @@ bin
 .bench-btree-data
 .bench-lsm-data
 .influxdb-bench-data
+.bench-pg-data

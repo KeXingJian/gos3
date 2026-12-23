@@ -65,6 +65,47 @@ services:
       - ./scripts/influx:/scripts/influx:ro
     restart: "no"
 
+  # PostgreSQL：作为真实 B+ 树存储引擎对照（替代手写 B+ 树）。
+  # gos3-btree 通过共享 /var/run/postgresql 的 Unix socket 连接，避免 TCP 网络往返进入统计。
+  postgres:
+    image: postgres:16-alpine
+    container_name: gos3-bench-postgres
+    profiles: ["btree"]
+    environment:
+      POSTGRES_USER: gos3
+      POSTGRES_PASSWORD: gos3
+      POSTGRES_DB: gos3
+      PGDATA: /var/lib/postgresql/data/pgdata
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - effective_cache_size=1GB
+      - -c
+      - synchronous_commit=on
+      - -c
+      - fsync=on
+      - -c
+      - full_page_writes=on
+      - -c
+      - unix_socket_directories=/var/run/postgresql
+    volumes:
+      - ./.bench-pg-data:/var/lib/postgresql/data
+      - pg-socket:/var/run/postgresql
+    deploy:
+      resources:
+        limits:
+          cpus: "${PG_CPUS:-2.0}"
+          memory: 1G
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gos3 -d gos3 && psql -U gos3 -d gos3 -tAc 'SELECT 1' >/dev/null 2>&1"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
   gos3-lsm:
     build:
       context: .
@@ -119,7 +160,9 @@ services:
       - server
       - -catalog
       - -catalog-engine
-      - btree
+      - pg
+      - -catalog-pg-dsn
+      - "host=/var/run/postgresql user=gos3 password=gos3 dbname=gos3 sslmode=disable"
       - -catalog-snap-docs
       - "${BENCH_SNAP_DOCS:-20000}"
       - -address
@@ -139,8 +182,11 @@ services:
     depends_on:
       influxdb:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
     volumes:
       - .bench-btree-data:/data
+      - pg-socket:/var/run/postgresql
     deploy:
       resources:
         limits:
@@ -179,7 +225,7 @@ services:
       - -bucket
       - ${BENCH_BUCKET:-bench}
       - -count
-      - "${BENCH_COUNT:-5000}"
+      - "${BENCH_COUNT:-50000}"
       - -concurrency
       - "${BENCH_CONCURRENCY:-16}"
       - -duration
@@ -211,7 +257,7 @@ services:
           memory: 1G
     command:
       - -engine
-      - btree
+      - pg
       - -round
       - "${BENCH_ROUND:-r1}"
       - -endpoint
@@ -246,3 +292,4 @@ volumes:
   influxdb-bench-data:
   bench-lsm-data:
   bench-btree-data:
+  pg-socket:

@@ -111,7 +111,8 @@ func runServer(args []string) int {
 	// 新建 bucket 的默认版本控制状态：默认 Enabled（默认开启版本控制）。
 	fs.StringVar(&cfg.VersioningDefault, "versioning-default", cfg.VersioningDefault, "default versioning status for new buckets: Enabled|Suspended|Disabled")
 	fs.StringVar(&cfg.CatalogDir, "catalog-dir", "", "catalog index directory (default <data-dir>/.catalog)")
-	fs.StringVar(&cfg.CatalogEngine, "catalog-engine", "lsm", "catalog storage engine: lsm (memtable+SSTable+compaction) or btree (paged B+ tree)")
+	fs.StringVar(&cfg.CatalogEngine, "catalog-engine", "lsm", "catalog storage engine: lsm (memtable+SSTable+compaction), pg/postgres (PostgreSQL B-tree), btree (built-in)")
+	fs.StringVar(&cfg.CatalogPGDSN, "catalog-pg-dsn", cfg.CatalogPGDSN, "PostgreSQL DSN for -catalog-engine=pg (supports unix socket host=/var/run/postgresql)")
 	fs.StringVar(&cfg.MetricsInfluxURL, "metrics-influx-url", "", "InfluxDB URL for metrics export (empty = disabled)")
 	// org/bucket/token 原本只走环境变量；但从 WSL 启动 Windows 二进制时环境变量
 	// 不会自动透传（需要 WSLENV），导致对照实验的指标静默写进默认 bucket。
@@ -211,6 +212,7 @@ func runServer(args []string) int {
 			SnapDocs:          cfg.CatalogSnapDocs,
 			ReconcileInterval: cfg.CatalogReconcile,
 			Engine:            cfg.CatalogEngine,
+			PGDSN:             cfg.CatalogPGDSN,
 			NoBloom:           cfg.CatalogNoBloom,
 		}, logger)
 		if err != nil {

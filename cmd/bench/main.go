@@ -2,7 +2,7 @@
 //
 // 它通过 HTTP Basic 鉴权的管理接口（与 scripts/seed-random-bin.sh 同源）：
 //   - seed：灌入 N 个对象（随机大小 / contentType / user-meta），填充索引；
-//   - put：在时长内并发随机上传对象，测量端到端 PUT 延迟与吞吐；
+//   - put：按 -count 固定次数并发随机上传对象，测量端到端 PUT 延迟与吞吐；
 //   - query：在时长内并发随机发索引查询，按 qtype 分开计时：
 //     contentType / size_range / time_range / prefix / pointget / negative / sql；
 //   - delete：并发删除已 seed 的对象（覆盖删除路径与二级索引摘除）。
@@ -181,27 +181,29 @@ func runSeed(c *benchClient, bucket string, count, concurrency, minSize, maxSize
 	fmt.Printf("seed: %d objects uploaded\n", count)
 }
 
-func runPut(c *benchClient, bucket string, d time.Duration, concurrency, minSize, maxSize int, seed uint64, keyPrefix string) {
+func runPut(c *benchClient, bucket string, count, concurrency, minSize, maxSize int, seed uint64, keyPrefix string) {
 	payload := make([]byte, maxSize)
 	fillPayload(payload, 1)
 
-	var ops, errors atomic.Int64
-	var bytesN atomic.Int64
-	deadline := time.Now().Add(d)
+	var ops, errors, bytesN atomic.Int64
+	var opSeq atomic.Int64
+	startTime := time.Now()
 	var wg sync.WaitGroup
 	for w := 0; w < concurrency; w++ {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			r := rand.New(rand.NewPCG(seed, uint64(worker)+1000))
-			var seq int64
-			for time.Now().Before(deadline) {
-				seq++
-				// 随机前缀 + put 键：避免所有 put 键按写入序聚集在主键尾部。
+			for {
+				n := opSeq.Add(1)
+				if n > int64(count) {
+					return
+				}
+				// size 与键都由 (seed, n) 派生，保证固定 seed 下每轮写入的对象集合完全一致。
+				r := objectRand(seed, n)
 				pref := r.Uint64N(1 << 32)
-				key := fmt.Sprintf("%08x-put-%d-%d", pref, worker, seq)
+				key := fmt.Sprintf("%08x-put-%08d", pref, n)
 				if keyPrefix != "" {
-					key = fmt.Sprintf("%08x-%s-put-%d-%d", pref, keyPrefix, worker, seq)
+					key = fmt.Sprintf("%08x-%s-put-%08d", pref, keyPrefix, n)
 				}
 				size := randInt(r, minSize, maxSize)
 				ct := contentTypeSet[r.IntN(len(contentTypeSet))]
@@ -222,8 +224,7 @@ func runPut(c *benchClient, bucket string, d time.Duration, concurrency, minSize
 		}(w)
 	}
 	wg.Wait()
-	elapsed := time.Since(deadline.Add(-d)).Seconds()
-	report("put", ops.Load(), errors.Load(), bytesN.Load(), elapsed)
+	report("put", ops.Load(), errors.Load(), bytesN.Load(), time.Since(startTime).Seconds())
 }
 
 // runQuery 在时长内并发随机发索引查询。
@@ -435,7 +436,7 @@ func main() {
 		runSeed(c, *bucket, *count, *concurrency, *minSize, *maxSize, *seed, keyPrefix)
 	}
 	if phases["put"] {
-		runPut(c, *bucket, *duration, *concurrency, *minSize, *maxSize, *seed, keyPrefix)
+		runPut(c, *bucket, *count, *concurrency, *minSize, *maxSize, *seed, keyPrefix)
 	}
 	if phases["query"] {
 		runQuery(c, *bucket, *duration, *concurrency, *seed, keyPrefix)

@@ -24,8 +24,12 @@ type Config struct {
 
 	// Engine 选择存储引擎实现（引擎级对照实验的切换开关）。
 	// "" 或 "lsm" = LSM（跳表 memtable + 多层 SSTable + compaction + 布隆过滤器）；
-	// "btree" = B+ 树（页式磁盘树 + buffer pool + checkpoint）。
+	// "pg" / "postgres" = PostgreSQL（真实 B+ 树索引，外部服务）；
+	// "btree" = 内置手写 B+ 树（保留给历史单测/对照）。
 	Engine string
+	// PGDSN 是 PostgreSQL 后端的连接串（Engine 为 pg 时必填）。
+	// compose 环境使用共享 /var/run/postgresql 的 Unix socket，避免 TCP 网络开销。
+	PGDSN string
 
 	// NoBloom 关闭 SSTable 的布隆过滤器（仅用于**消融实验**）。
 	NoBloom bool
@@ -182,13 +186,13 @@ func (e *Engine) applyLoop() {
 	for {
 		select {
 		case ev := <-e.applyQ:
-			e.applyEvent(ev)
+			e.applyEvents(e.collectApplyBatch(ev))
 		case <-e.applyStop:
 			// 停机时把队列排空，保证 Close 之后索引状态是完整的。
 			for {
 				select {
 				case ev := <-e.applyQ:
-					e.applyEvent(ev)
+					e.applyEvents(e.collectApplyBatch(ev))
 				default:
 					return
 				}
@@ -197,13 +201,74 @@ func (e *Engine) applyLoop() {
 	}
 }
 
+const applyBatchMax = 256
+
+// collectApplyBatch 把队列里已经到达的事件攒成一批；只有事务型后端才攒批，
+// 进程内后端保持逐条 apply 的原有行为。
+func (e *Engine) collectApplyBatch(first Event) []Event {
+	evs := []Event{first}
+	if _, ok := e.store.(batchStore); !ok {
+		return evs
+	}
+	for len(evs) < applyBatchMax {
+		select {
+		case ev := <-e.applyQ:
+			evs = append(evs, ev)
+		default:
+			return evs
+		}
+	}
+	return evs
+}
+
+// applyEvents 在写锁内按顺序应用一批事件；事务型后端共用一个事务提交。
+func (e *Engine) applyEvents(evs []Event) {
+	if len(evs) == 0 {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	b, _ := e.store.(batchStore)
+	started := false
+	commit := func() {
+		if started {
+			if err := b.CommitBatch(); err != nil && e.applyErr == nil {
+				e.applyErr = err
+			}
+			started = false
+		}
+	}
+	defer commit()
+	for _, ev := range evs {
+		needSnap := e.cfg.SnapDocs > 0 && e.walDocs+1 >= e.cfg.SnapDocs
+		if needSnap {
+			commit()
+		}
+		if b != nil && !started && !needSnap {
+			if err := b.BeginBatch(); err == nil {
+				started = true
+			} else if e.applyErr == nil {
+				e.applyErr = err
+			}
+		}
+		e.applyEventLocked(ev)
+	}
+}
+
 // applyEvent 把一条事件应用到内存索引。applier 线程独占调用。
 func (e *Engine) applyEvent(ev Event) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.applyEventLocked(ev)
+}
+
+func (e *Engine) applyEventLocked(ev Event) {
 	applyStart := time.Now()
 	e.ix.apply(ev)
 	e.appliedSeq = e.ix.appliedSeq
+	if ss, ok := e.store.(appliedSeqStore); ok {
+		ss.SetAppliedSeq(e.appliedSeq)
+	}
 	metrics.Observe("gos3_catalog", map[string]string{"op": "apply"}, time.Since(applyStart))
 	e.walDocs++
 	if e.cfg.SnapDocs > 0 && e.walDocs >= e.cfg.SnapDocs {
@@ -359,6 +424,21 @@ func (e *Engine) recover() error {
 			appliedSeq = seq
 		}
 	}
+	// 事务型后端（PostgreSQL）每次 apply 都直接落库，后端自身记录的
+	// applied_seq 以及 MANIFEST 的 AppliedSeq 均可信；取最大值跳过已落库的
+	// WAL，避免启动时把全部历史记录重新写一遍。
+	if ss, ok := e.store.(appliedSeqStore); ok {
+		if seq, err := ss.LoadAppliedSeq(); err == nil && seq > appliedSeq {
+			appliedSeq = seq
+		}
+		// MANIFEST 的 AppliedSeq 只有在后端确实已有数据时才可信；
+		// 若 PG 数据目录被清空而本地 .catalog 尚在，必须从 WAL 重建。
+		if m.AppliedSeq > appliedSeq {
+			if has, err := ss.HasData(); err == nil && has {
+				appliedSeq = m.AppliedSeq
+			}
+		}
+	}
 
 	//是否存在文件破坏性修改
 	needSnapshot := m.SnapshotDocs > 0 && len(m.Files) == 0
@@ -381,6 +461,7 @@ func (e *Engine) recover() error {
 			return e.fullRebuild()
 		}
 	}
+	e.ix.appliedSeq = appliedSeq
 	if err := e.replayWAL(appliedSeq); err != nil {
 		return e.fullRebuild()
 	}
@@ -417,9 +498,22 @@ func (e *Engine) initStoreGen(gen uint64) error {
 }
 
 // replayWAL 以 appliedSeq 为起点重放 WAL，检测断号；seq <= appliedSeq 的记录跳过。
+//
+// 事务型后端（PostgreSQL）按批提交，避免每条 WAL 记录触发一次 fsync——
+// 否则数万条记录的启动重放会耗时数分钟。
 func (e *Engine) replayWAL(appliedSeq uint64) error {
 	expected := appliedSeq + 1
-	return e.wal.Replay(func(seq uint64, op Op, doc *Doc) error {
+	bs, _ := e.store.(batchStore)
+	batchStarted := false
+	var replayed int
+	flushBatch := func() error {
+		if bs != nil && batchStarted {
+			batchStarted = false
+			return bs.CommitBatch()
+		}
+		return nil
+	}
+	err := e.wal.Replay(func(seq uint64, op Op, doc *Doc) error {
 		doc.Seq = seq
 		if seq <= appliedSeq {
 			return nil // 快照已包含（截断前残留的旧段）
@@ -428,9 +522,26 @@ func (e *Engine) replayWAL(appliedSeq uint64) error {
 			return fmt.Errorf("catalog: wal gap at seq %d, want %d", seq, expected)
 		}
 		expected++
+		if bs != nil && !batchStarted {
+			if err := bs.BeginBatch(); err != nil {
+				return err
+			}
+			batchStarted = true
+		}
 		e.ix.apply(Event{Op: op, Doc: *doc})
+		if ss, ok := e.store.(appliedSeqStore); ok {
+			ss.SetAppliedSeq(e.ix.appliedSeq)
+		}
+		replayed++
+		if bs != nil && replayed%512 == 0 {
+			return flushBatch()
+		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	return flushBatch()
 }
 
 // fullRebuild 以 sidecar 为唯一真相全量重建：新 gen 快照 + 清旧段 + 换新 WAL。
@@ -466,17 +577,52 @@ func (e *Engine) fullRebuild() error {
 		return err
 	}
 	ix := newMemoryIndex(st, e.cfg.Index)
+	bs, _ := st.(batchStore)
+	batchStarted := false
+	flushBatch := func() error {
+		if bs != nil && batchStarted {
+			batchStarted = false
+			return bs.CommitBatch()
+		}
+		return nil
+	}
 	var maxSeq uint64
-	if err := e.rebuild(func(ev Event) error {
+	rebuildErr := e.rebuild(func(ev Event) error {
 		maxSeq++
 		d := ev.Doc
 		d.Seq = maxSeq
+		if bs != nil && !batchStarted {
+			if err := bs.BeginBatch(); err != nil {
+				return err
+			}
+			batchStarted = true
+		}
 		ix.load(&d)
+		if bs != nil && maxSeq%512 == 0 {
+			if err := flushBatch(); err != nil {
+				return err
+			}
+		}
 		return nil
-	}); err != nil {
+	})
+	if err := flushBatch(); err != nil {
 		return err
 	}
+	if rebuildErr != nil {
+		return rebuildErr
+	}
 	ix.appliedSeq = maxSeq
+	if ss, ok := st.(appliedSeqStore); ok {
+		ss.SetAppliedSeq(maxSeq)
+		if bs != nil {
+			if err := bs.BeginBatch(); err != nil {
+				return err
+			}
+			if err := bs.CommitBatch(); err != nil {
+				return err
+			}
+		}
+	}
 
 	if e.wal != nil {
 		if err := e.wal.Close(); err != nil {

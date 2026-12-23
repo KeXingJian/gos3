@@ -9,6 +9,10 @@
 //     （例如实验刚跑完选 Last 1 hour；只跑 seed 阶段时 op=put/query 的图为空属正常）。
 //   - Flux 中 count/aggregateWindow(sum) 结果是 uint，与浮点数运算前需 float(v: r.count)。
 //
+// 说明：手写 B+ 树已替换为外部 PostgreSQL（服务端 engine tag 为 pg），
+// 为兼容已有看板/统计脚本，仍写入 metrics_btree bucket；比较主口径看视图 12
+//（catalog_backend 服务端执行时间，已排除 client/socket 传输等待）。
+//
 // 实验数据分两个 bucket：metrics_lsm / metrics_btree（由
 // scripts/influx/init-buckets.sh 创建）。视图用 union 合并两桶，
 // 靠 engine tag 区分（gos3 server / bench 上报时已带 engine=lsm|btree），
@@ -177,3 +181,19 @@ union(tables: [
   |> group(columns: ["engine", "op"])
   |> median()
   |> yield(name: "per_round_median")
+
+// ─────────────────────────────────────────────────────────────
+// 视图 12 · 后端服务端执行时间（主对比口径，排除 gos3↔PG 网络/socket 等待）
+//   PG：每条 SQL 内 clock_timestamp() 返回服务端执行耗时；
+//   LSM：计时包装在 kvStore 后端方法上。两边都不含客户端传输时间。
+// ─────────────────────────────────────────────────────────────
+union(tables: [
+  from(bucket: "metrics_lsm") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
+  from(bucket: "metrics_btree") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
+])
+  |> filter(fn: (r) => r._measurement == "catalog_backend")
+  |> filter(fn: (r) => r._field == "count" or r._field == "dur_sum_ms")
+  |> pivot(rowKey: ["_time", "engine", "op", "ks"], columnKey: ["_field"], valueColumn: "_value")
+  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / float(v: r.count)}))
+  |> group(columns: ["engine", "op", "ks"])
+  |> yield(name: "backend_server_mean_ms")

@@ -339,10 +339,10 @@
         },
         {
           "kind": "Xy",
-          "name": "索引滞后 / 背压",
+          "name": "索引规模 (docs)",
           "queries": [
             {
-              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\")\n  |> filter(fn: (r) => r._field == \"queue_len\" or r._field == \"dropped\" or r._field == \"pending_wal\")\n  |> group(columns: [\"engine\", \"_field\"])\n  |> yield(name: \"catalog_lag\")"
+              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\" and r._field == \"docs\")\n  |> group(columns: [\"engine\"])\n  |> yield(name: \"docs\")"
             }
           ],
           "colors": [
@@ -380,10 +380,10 @@
         },
         {
           "kind": "Xy",
-          "name": "索引规模 (docs)",
+          "name": "每轮中位数汇总 (ms)",
           "queries": [
             {
-              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"gos3_catalog\" and r._field == \"docs\")\n  |> group(columns: [\"engine\"])\n  |> yield(name: \"docs\")"
+              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"bench_client\" and (r.op == \"put\" or r.op == \"query\"))\n  |> filter(fn: (r) => r._field == \"count\" or r._field == \"dur_sum_ms\")\n  |> pivot(rowKey: [\"_time\", \"round\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> map(fn: (r) => ({r with _field: \"mean_ms\", _value: r.dur_sum_ms / float(v: r.count)}))\n  |> group(columns: [\"engine\", \"op\", \"round\"])\n  |> mean()\n  |> group(columns: [\"engine\", \"op\"])\n  |> median()\n  |> yield(name: \"per_round_median\")"
             }
           ],
           "colors": [
@@ -421,10 +421,10 @@
         },
         {
           "kind": "Xy",
-          "name": "每轮中位数汇总 (ms)",
+          "name": "后端服务端执行时间 (ms，主口径)",
           "queries": [
             {
-              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"bench_client\" and (r.op == \"put\" or r.op == \"query\"))\n  |> filter(fn: (r) => r._field == \"count\" or r._field == \"dur_sum_ms\")\n  |> pivot(rowKey: [\"_time\", \"round\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> map(fn: (r) => ({r with _field: \"mean_ms\", _value: r.dur_sum_ms / float(v: r.count)}))\n  |> group(columns: [\"engine\", \"op\", \"round\"])\n  |> mean()\n  |> group(columns: [\"engine\", \"op\"])\n  |> median()\n  |> yield(name: \"per_round_median\")"
+              "query": "union(tables: [\n  from(bucket: \"metrics_lsm\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n  from(bucket: \"metrics_btree\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),\n])\n  |> filter(fn: (r) => r._measurement == \"catalog_backend\")\n  |> filter(fn: (r) => r._field == \"count\" or r._field == \"dur_sum_ms\")\n  |> pivot(rowKey: [\"_time\", \"engine\", \"op\", \"ks\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> map(fn: (r) => ({r with _field: \"mean_ms\", _value: r.dur_sum_ms / float(v: r.count)}))\n  |> group(columns: [\"engine\", \"op\", \"ks\"])\n  |> yield(name: \"backend_server_mean_ms\")"
             }
           ],
           "colors": [

@@ -143,6 +143,23 @@ type compactionBackend interface {
 	setCompactNotify(func())
 }
 
+// batchStore 由支持事务批提交的后端实现（PostgreSQL）：
+// engine 会攒一批 apply 事件，在一个事务里写完再统一 commit，
+// 避免每条 kv 写入都 fsync 一次。进程内后端（LSM/B+ 树）不需要实现。
+type batchStore interface {
+	BeginBatch() error
+	CommitBatch() error
+}
+
+// appliedSeqStore 由能持久化「已 apply 到的 seq」的后端实现（PostgreSQL）。
+// 启动恢复时据此跳过已落库的 WAL 记录，避免重放整个历史。
+type appliedSeqStore interface {
+	LoadAppliedSeq() (uint64, error)
+	SetAppliedSeq(seq uint64)
+	// HasData 报告后端是否已有持久化数据，用于判断恢复时能否信任 MANIFEST 的 AppliedSeq。
+	HasData() (bool, error)
+}
+
 // StoreStats 是 kvStore 的状态摘要，供 /catalog/status 与实验指标使用。
 type StoreStats struct {
 	// Keys 是主键键空间的条目数。
@@ -173,6 +190,8 @@ func newStore(cfg Config) (kvStore, error) {
 	switch strings.ToLower(strings.TrimSpace(cfg.Engine)) {
 	case "", "lsm":
 		return newLSMStore(cfg)
+	case "pg", "postgres":
+		return newPGStore(cfg)
 	case "btree":
 		return newBTreeStore(cfg)
 	default:

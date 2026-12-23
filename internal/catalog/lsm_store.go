@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // LSM 后端：跳表 memtable + 多层 SSTable + compaction + 布隆过滤器。
@@ -959,6 +960,8 @@ func (s *lsmStore) Stats() StoreStats {
 
 // Get 点查：memtable 优先（最新），再逐层查 SSTable（层号小者更新）。
 func (h *lsmKS) Get(key []byte) (*Doc, bool) {
+	start := time.Now()
+	defer func() { observeBackend("get", h.ks.String(), time.Since(start)) }()
 	s := h.store
 	if d, ok := s.mem(h.ks).Get(key); ok {
 		return d, true
@@ -1063,6 +1066,8 @@ func (r *sstReader) readBlock(b sstBlock) ([]byte, error) {
 
 // Upsert 写入 memtable；超过阈值触发 flush。
 func (h *lsmKS) Upsert(key []byte, doc *Doc) (*Doc, bool) {
+	start := time.Now()
+	defer func() { observeBackend("upsert", h.ks.String(), time.Since(start)) }()
 	s := h.store
 	m := s.mem(h.ks)
 	old, existed := m.Upsert(key, doc)
@@ -1076,6 +1081,8 @@ func (h *lsmKS) Upsert(key []byte, doc *Doc) (*Doc, bool) {
 
 // Delete 删除：LSM 写墓碑而非物理删除。
 func (h *lsmKS) Delete(key []byte) (*Doc, bool) {
+	start := time.Now()
+	defer func() { observeBackend("delete", h.ks.String(), time.Since(start)) }()
 	s := h.store
 	m := s.mem(h.ks)
 	old, existed := m.Get(key)
@@ -1098,6 +1105,8 @@ func oldSeq(d *Doc) uint64 {
 
 // Len 返回该键空间的条目数。
 func (h *lsmKS) Len() int {
+	start := time.Now()
+	defer func() { observeBackend("len", h.ks.String(), time.Since(start)) }()
 	s := h.store
 	n := s.mem(h.ks).Len()
 	for li := range s.levels {
@@ -1112,6 +1121,8 @@ func (h *lsmKS) Len() int {
 
 // Seek 返回第一个 >= start 的迭代器（memtable 与多层 SSTable 归并）。
 func (h *lsmKS) Seek(start []byte) iterator {
+	t0 := time.Now()
+	defer func() { observeBackend("seek", h.ks.String(), time.Since(t0)) }()
 	s := h.store
 	it := &lsmIter{store: s, ks: h.ks, start: start}
 	// memtable 来源：最新。
@@ -1177,7 +1188,11 @@ type lsmCand struct {
 func (it *lsmIter) Valid() bool { return !it.done && it.cur != nil }
 
 // Next 前进到下一条。
-func (it *lsmIter) Next() { it.advance() }
+func (it *lsmIter) Next() {
+	start := time.Now()
+	it.advance()
+	observeBackend("next", it.ks.String(), time.Since(start))
+}
 
 // Key 返回当前键。
 func (it *lsmIter) Key() []byte {
