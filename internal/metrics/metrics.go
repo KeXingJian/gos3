@@ -221,7 +221,11 @@ func sortTags(tags []Tag) {
 }
 
 func tagsString(tags []Tag) string {
-	var b []byte
+	n := 0
+	for _, t := range tags {
+		n += len(t.Key) + len(t.Value) + 2
+	}
+	b := make([]byte, 0, n)
 	for _, t := range tags {
 		b = append(b, t.Key...)
 		b = append(b, '=')

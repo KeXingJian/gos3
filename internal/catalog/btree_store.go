@@ -302,6 +302,11 @@ func decodeBtreePage(buf []byte, num uint32) (*btreePage, error) {
 	count := int(binary.LittleEndian.Uint16(buf[2:4]))
 	lsn := binary.LittleEndian.Uint64(buf[4:12])
 	pg := &btreePage{num: num, leaf: flags == btreePageLeaf, lsn: lsn}
+	if count > btreePageSize/btreeSlotSize {
+		count = btreePageSize / btreeSlotSize
+	}
+	pg.keys = make([][]byte, 0, count)
+	pg.values = make([]*Doc, 0, count)
 	slotBase := btreePageHeaderSize
 	for i := 0; i < count; i++ {
 		pos := slotBase + i*btreeSlotSize
@@ -541,8 +546,11 @@ func (s *btreeStore) splitPage(pg *btreePage) error {
 	// 重新分配：按键序把本页的键分给左页与右页，
 	// 切分点由**字节数**决定，但要保证左页不超限。
 	boundary := pg.keys[mid]
-	leftKeys, leftVals := pg.keys[:0:0], pg.values[:0:0]
-	rightKeys, rightVals := [][]byte{}, []*Doc{}
+	n := len(pg.keys)
+	leftKeys := make([][]byte, 0, mid)
+	leftVals := make([]*Doc, 0, mid)
+	rightKeys := make([][]byte, 0, n-mid)
+	rightVals := make([]*Doc, 0, n-mid)
 	leftBytes := 0
 	for i := range pg.keys {
 		if compareBytes(pg.keys[i], boundary) < 0 {

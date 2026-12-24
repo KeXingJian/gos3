@@ -267,7 +267,7 @@ func (ix *memoryIndex) search(f Filter, gen uint64) (SearchResult, error) {
 	} else {
 		// 时间 / 大小分档索引只是「按时间序 / 按分档序」有序，与主键序不一致，
 		// 必须物化命中集后统一按主键排序，才能保证分页游标稳定。
-		matched := make([]queryDoc, 0)
+		matched := make([]queryDoc, 0, max(f.Limit, 16))
 		iter(func(d *Doc) bool {
 			res.Scanned++
 			if f.match(d) {
@@ -543,6 +543,7 @@ func (ix *memoryIndex) stats(opts StatsOptions, gen uint64) (StatsResult, error)
 		g.Count++
 		g.TotalSize += d.Size
 	}
+	res.Groups = make([]StatsGroup, 0, len(groups))
 	for _, g := range groups {
 		res.Groups = append(res.Groups, *g)
 	}

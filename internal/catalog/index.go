@@ -182,7 +182,7 @@ func (ix *memoryIndex) clearLatest(bucket, key, exceptVersionID string, oldVersi
 	}
 
 	prefix := encodeKeys(bucket, key)
-	var victims []*Doc
+	victims := make([]*Doc, 0, 4)
 	it := ix.primary.Seek(prefix)
 	for it.Valid() && bytes.HasPrefix(it.Key(), prefix) {
 		d := it.Doc()

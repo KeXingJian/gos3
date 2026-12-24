@@ -124,7 +124,7 @@ func (e *Erasure) MakeBucket(ctx context.Context, bucket string) error {
 		return ErrInvalidBucketName
 	}
 	created, existed := 0, 0
-	var errs []error
+	errs := make([]error, 0, len(e.disks))
 	for _, d := range e.disks {
 		fi, err := d.Stat(ctx, diskBucketMetaDir(bucket))
 		if err != nil {
@@ -192,7 +192,7 @@ func (e *Erasure) DeleteBucket(ctx context.Context, bucket string) error {
 // 且这些盘上都没有对象元数据，就认为为空（单盘不可达不影响判断）。
 func (e *Erasure) bucketEmpty(ctx context.Context, bucket string) (bool, error) {
 	listed := 0
-	var errs []error
+	errs := make([]error, 0, len(e.disks))
 	for _, d := range e.disks {
 		files, _, err := d.Walk(ctx, diskBucketMetaDir(bucket))
 		if err != nil {
@@ -277,7 +277,7 @@ func (e *Erasure) ListBuckets(ctx context.Context) ([]BucketInfo, error) {
 	if listed < e.readQuorum() {
 		return nil, fmt.Errorf("%w: list buckets (listable drives %d/%d)", ErrReadQuorum, listed, e.readQuorum())
 	}
-	var buckets []BucketInfo
+	buckets := make([]BucketInfo, 0, len(counts))
 	for name, c := range counts {
 		if c < e.readQuorum() {
 			continue
@@ -872,7 +872,7 @@ func (e *Erasure) PutObjectPart(ctx context.Context, bucket, object, uploadID st
 		return PartInfo{}, err
 	}
 	ok := 0
-	var errs []error
+	errs := make([]error, 0, len(e.disks))
 	for _, d := range e.disks {
 		if err := d.WriteFile(ctx, diskPartMetaPath(bucket, uploadID, partNumber), metaData); err != nil {
 			errs = append(errs, err)
@@ -898,7 +898,7 @@ func (e *Erasure) stageAndCommitPart(ctx context.Context, bucket, uploadID strin
 	finalPath := diskUploadPartPath(bucket, uploadID, partNumber, dataID)
 
 	staged := 0
-	var errs []error
+	errs := make([]error, 0, len(shards))
 	for i, shard := range shards {
 		if i >= len(e.disks) {
 			break
@@ -1137,7 +1137,7 @@ func (e *Erasure) AbortMultipartUpload(ctx context.Context, bucket, object, uplo
 	}
 	// 所有盘一起清理，不再只看 disks[0]
 	ok := 0
-	var errs []error
+	errs := make([]error, 0, len(e.disks))
 	for _, d := range e.disks {
 		if err := d.DeleteDir(ctx, diskUploadDir(bucket, uploadID)); err != nil {
 			errs = append(errs, err)
@@ -1357,7 +1357,7 @@ func (e *Erasure) putBytes(ctx context.Context, bucket, object, versionID string
 	tmpPath := diskObjectPartTmpPath(bucket, object, dataID, 1)
 	finalPath := diskObjectPartPath(bucket, object, dataID, 1)
 	staged := 0
-	var errs []error
+	errs := make([]error, 0, len(shards))
 	for i, shard := range shards {
 		if i >= len(e.disks) {
 			break
@@ -1425,7 +1425,7 @@ func (e *Erasure) writeMetaAll(ctx context.Context, bucket, object string, meta 
 		return err
 	}
 	ok := 0
-	var errs []error
+	errs := make([]error, 0, len(e.disks))
 	for _, d := range e.disks {
 		if err := d.WriteFile(ctx, diskMetaPath(bucket, object), data); err != nil {
 			errs = append(errs, err)
@@ -1457,7 +1457,7 @@ func (e *Erasure) writeOrRemoveMeta(ctx context.Context, bucket, object string, 
 		return e.writeMetaAll(ctx, bucket, object, meta)
 	}
 	ok := 0
-	var errs []error
+	errs := make([]error, 0, len(e.disks))
 	for _, d := range e.disks {
 		if err := d.DeleteFile(ctx, diskMetaPath(bucket, object)); err != nil {
 			errs = append(errs, err)
@@ -1666,7 +1666,7 @@ func (e *Erasure) writeUploadMeta(ctx context.Context, bucket, uploadID string, 
 		return err
 	}
 	ok := 0
-	var errs []error
+	errs := make([]error, 0, len(e.disks))
 	for _, d := range e.disks {
 		if err := d.WriteFile(ctx, diskUploadMetaPath(bucket, uploadID), data); err != nil {
 			errs = append(errs, err)
@@ -1726,7 +1726,7 @@ func diskWalkMetas(ctx context.Context, d disk.Disk, bucket string) ([]objectMet
 	if err != nil {
 		return nil, err
 	}
-	var out []objectMetaEntry
+	out := make([]objectMetaEntry, 0, len(files))
 	for _, f := range files {
 		base := path.Base(f)
 		if strings.HasPrefix(base, ".") || !strings.HasSuffix(base, ".json") {

@@ -87,7 +87,7 @@ func (s *Syncer) Replicate(ctx context.Context, ev catalog.Event) error {
 	}
 	wg.Wait()
 
-	var failed []string
+	failed := make([]string, 0, len(states))
 	for i, e := range errs {
 		if e != nil {
 			failed = append(failed, fmt.Sprintf("%s: %v", states[i].Addr, e))

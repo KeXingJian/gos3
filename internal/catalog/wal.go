@@ -135,7 +135,7 @@ func listSegmentNums(dir string, gen uint64) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	var nums []int
+	nums := make([]int, 0, len(entries))
 	for _, e := range entries {
 		name := e.Name()
 		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".wal") {

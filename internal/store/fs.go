@@ -255,7 +255,7 @@ func (f *FS) ListBuckets(ctx context.Context) ([]BucketInfo, error) {
 		}
 		return nil, err
 	}
-	var buckets []BucketInfo
+	buckets := make([]BucketInfo, 0, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() || !validBucketName(e.Name()) {
 			continue
@@ -763,7 +763,7 @@ type listObjectItem struct {
 }
 
 func buildObjectsResult(metas []objectMetaEntry, bucket string, opts ListOptions) ListObjectsResult {
-	var items []listObjectItem
+	items := make([]listObjectItem, 0, len(metas))
 	for _, entry := range metas {
 		if !strings.HasPrefix(entry.key, opts.Prefix) || len(entry.meta.Versions) == 0 {
 			continue
@@ -785,7 +785,7 @@ func paginateObjects(items []listObjectItem, opts ListOptions) ListObjectsResult
 		prefix   string
 		isPrefix bool
 	}
-	var entries []entry
+	entries := make([]entry, 0, len(items))
 	if opts.Delimiter == "" {
 		for _, it := range items {
 			entries = append(entries, entry{sortKey: it.key, key: it.key})
@@ -814,6 +814,9 @@ func paginateObjects(items []listObjectItem, opts ListOptions) ListObjectsResult
 		infoByKey[it.key] = it.info
 	}
 	var result ListObjectsResult
+	capHint := min(max, len(entries))
+	result.Objects = make([]ObjectInfo, 0, capHint)
+	result.CommonPrefixes = make([]string, 0, capHint)
 	lastMarker := ""
 	for _, e := range entries {
 		if opts.Marker != "" && e.sortKey <= opts.Marker {
@@ -886,7 +889,11 @@ func versionsOfMeta(bucket, object string, meta fsMeta) ListVersionsResult {
 
 func buildVersionsResult(metas []objectMetaEntry, bucket string, opts ListOptions) ListVersionsResult {
 	max := normalizeMaxKeys(opts.MaxKeys)
-	var result ListVersionsResult
+	capHint := min(max, len(metas))
+	result := ListVersionsResult{
+		Versions:       make([]VersionInfo, 0, capHint),
+		CommonPrefixes: make([]string, 0, capHint),
+	}
 	seenPrefix := make(map[string]struct{})
 	count := 0
 	lastKey, lastVersion := "", ""
@@ -1090,7 +1097,7 @@ func (f *FS) ListObjectParts(ctx context.Context, bucket, object, uploadID strin
 	if err != nil {
 		return nil, err
 	}
-	var parts []PartInfo
+	parts := make([]PartInfo, 0, len(entries))
 	for _, e := range entries {
 		name := e.Name()
 		if !strings.HasPrefix(name, "part.") || !strings.HasSuffix(name, ".json") {
@@ -1236,7 +1243,7 @@ func (f *FS) ListMultipartUploads(ctx context.Context, bucket string) ([]Multipa
 		}
 		return nil, err
 	}
-	var uploads []MultipartInfo
+	uploads := make([]MultipartInfo, 0, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -1437,7 +1444,7 @@ func (f *FS) Close() error {
 // 注意：它只改内存中的元数据，不删除任何数据 —— 数据清理由调用方在元数据提交成功后进行，
 // 这样「先提交、后删旧」不会出现新旧都不完整的窗口。
 func dropVersionMeta(meta fsMeta, versionID string) (fsMeta, []fsVersion) {
-	var dropped []fsVersion
+	dropped := make([]fsVersion, 0, 1)
 	kept := make([]fsVersion, 0, len(meta.Versions))
 	for _, version := range meta.Versions {
 		if version.VersionID == versionID {

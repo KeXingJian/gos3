@@ -164,7 +164,7 @@ func (c *ChangeLog) listSegments() ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	var nums []int
+	nums := make([]int, 0, len(entries))
 	for _, e := range entries {
 		name := e.Name()
 		if len(name) != len("chg-000000.log") || name[:4] != "chg-" || name[len(name)-4:] != ".log" {
@@ -439,7 +439,7 @@ func (c *ChangeLog) ReadSince(since uint64) ([]ChangeRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []ChangeRecord
+	out := make([]ChangeRecord, 0, len(nums)*16)
 	for _, n := range nums {
 		f, err := os.Open(c.segFileName(n))
 		if err != nil {

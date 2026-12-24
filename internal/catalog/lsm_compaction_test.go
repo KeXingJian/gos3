@@ -67,8 +67,8 @@ func TestLSMCompactionScheduleSeparatesFromExecution(t *testing.T) {
 	if st.needsCompaction() {
 		t.Fatal("expected no pending compaction after drain")
 	}
-	if n := len(st.levels[0]); n != lsmLevelSizes[0] {
-		t.Fatalf("L0 files = %d, want %d after compaction", n, lsmLevelSizes[0])
+	if n := len(st.levels[0]); n != 0 {
+		t.Fatalf("L0 files = %d, want 0 after compaction", n)
 	}
 	if n := len(st.levels[1]); n != 1 {
 		t.Fatalf("L1 files = %d, want 1 after compaction", n)

@@ -121,7 +121,7 @@ func newSSTWriterOpt(path string, level int, ks Keyspace, noBloom bool) (*sstWri
 	if err != nil {
 		return nil, err
 	}
-	return &sstWriter{path: path, file: f, level: level, ks: ks, noBloom: noBloom}, nil
+	return &sstWriter{path: path, file: f, level: level, ks: ks, noBloom: noBloom, buf: make([]byte, 0, lsmBlockSize)}, nil
 }
 
 // add 追加一条记录（键必须严格递增）。
@@ -591,6 +591,7 @@ func writeMemTableSST(path string, ks Keyspace, m, tb *omap, noBloom bool) (*sst
 	if err != nil {
 		return nil, err
 	}
+	w.allKeys = make([][]byte, 0, m.Len()+tb.Len())
 	// 墓碑与普通键都是有序跳表，直接双指针归并成一条严格递增的流。
 	// 同一个键墓碑优先，避免被同键的普通值覆盖。
 	mi := m.Seek(nil)
@@ -896,20 +897,17 @@ func (s *lsmStore) pickCompactionLocked() (li int, ks Keyspace, merge []*sstRead
 			counts[r.st.ks]++
 		}
 		// 只合并**同一键空间**的文件：不同键空间共用一层，按键空间分组。
+		// 合并该键空间在该层的全部文件，才能真正减少文件数；
+		// 若只把超出阈值的那几个文件搬到下一层，文件总数不会下降，
+		// 每次点查都要扫描的文件数会随写入量线性增长，apply 延迟持续上升。
 		for _, ks := range s.keyspacesInLevel(li) {
-			limit := lsmLevelSizes[li]
-			if counts[ks] <= limit {
+			if counts[ks] <= lsmLevelSizes[li] {
 				continue
 			}
-			excess := counts[ks] - limit
-			var picked []*sstReader
+			picked := make([]*sstReader, 0, counts[ks])
 			for _, r := range s.levels[li] {
-				if r.st.ks != ks {
-					continue
-				}
-				picked = append(picked, r)
-				if len(picked) == excess {
-					break
+				if r.st.ks == ks {
+					picked = append(picked, r)
 				}
 			}
 			return li, ks, picked, true
@@ -959,7 +957,11 @@ func (s *lsmStore) files() []string {
 }
 
 func (s *lsmStore) filesLocked() []string {
-	var files []string
+	total := 0
+	for li := range s.levels {
+		total += len(s.levels[li])
+	}
+	files := make([]string, 0, total)
 	for li := range s.levels {
 		for _, r := range s.levels[li] {
 			files = append(files, filepath.Base(r.st.path))
@@ -971,7 +973,7 @@ func (s *lsmStore) filesLocked() []string {
 // keyspacesInLevel 返回某层里出现的所有键空间（调用方持有 s.mu）。
 func (s *lsmStore) keyspacesInLevel(li int) []Keyspace {
 	seen := map[Keyspace]bool{}
-	var out []Keyspace
+	out := make([]Keyspace, 0, len(s.levels[li]))
 	for _, r := range s.levels[li] {
 		if !seen[r.st.ks] {
 			seen[r.st.ks] = true
@@ -989,7 +991,11 @@ func (s *lsmStore) mergeSSTs(li int, ks Keyspace, name string, merge []*sstReade
 		doc  *Doc
 		tomb bool
 	}
-	var all []kv
+	totalEntries := 0
+	for _, r := range merge {
+		totalEntries += r.st.entries
+	}
+	all := make([]kv, 0, totalEntries)
 	// 倒序收集（新文件在后 → 同键时新文件先出现 → 去重保留新的）。
 	for fi := len(merge) - 1; fi >= 0; fi-- {
 		r := merge[fi]
@@ -1023,6 +1029,7 @@ func (s *lsmStore) mergeSSTs(li int, ks Keyspace, name string, merge []*sstReade
 	if err != nil {
 		return nil, err
 	}
+	w.allKeys = make([][]byte, 0, len(dedup))
 	for _, e := range dedup {
 		if err := w.add(e.key, e.doc, e.tomb); err != nil {
 			w.abort()
@@ -1389,6 +1396,17 @@ func (h *lsmKS) Seek(start []byte) iterator {
 	s := h.store
 	it := &lsmIter{store: s, ks: h.ks, start: start}
 	s.mu.RLock()
+	memCap := 2 + 2*len(s.frozen[h.ks])
+	srcCap := 0
+	for li := range s.levels {
+		for _, r := range s.levels[li] {
+			if r.st.ks == h.ks {
+				srcCap++
+			}
+		}
+	}
+	it.memSrcs = make([]lsmMemSrc, 0, memCap)
+	it.srcs = make([]lsmSrc, 0, srcCap)
 	// 活跃 memtable/墓碑：最新层，order 最大。
 	if m := s.mems[h.ks]; m != nil {
 		it.addMemSrc(m, false, 1<<30, start)

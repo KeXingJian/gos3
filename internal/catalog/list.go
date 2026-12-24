@@ -30,7 +30,7 @@ func (ix *memoryIndex) list(bucket string, opts store.ListOptions) store.ListObj
 		prefix   string
 		isPrefix bool
 	}
-	var entries []entry
+	entries := make([]entry, 0, max)
 	seen := map[string]struct{}{}
 
 	// 主键索引按 key 有序，这里只触碰 bucket+prefix 范围内的文档。
@@ -65,6 +65,9 @@ func (ix *memoryIndex) list(bucket string, opts store.ListOptions) store.ListObj
 	// 主键有序扫描产出的 entries 已按 sortKey 升序（对象 key 与派生 common prefix
 	// 都随扫描单调不减），无需二次排序。
 	var result store.ListObjectsResult
+	capHint := min(max, len(entries))
+	result.Objects = make([]store.ObjectInfo, 0, capHint)
+	result.CommonPrefixes = make([]string, 0, capHint)
 	lastMarker := ""
 	for _, en := range entries {
 		if opts.Marker != "" && en.sortKey <= opts.Marker {

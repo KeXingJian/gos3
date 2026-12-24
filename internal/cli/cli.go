@@ -549,8 +549,9 @@ func splitPeers(s string) []string {
 	if s == "" {
 		return nil
 	}
-	var out []string
-	for _, p := range strings.Split(s, ",") {
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
 		// 去除首尾空白，忽略空项
 		if p = strings.TrimSpace(p); p != "" {
 			out = append(out, p)

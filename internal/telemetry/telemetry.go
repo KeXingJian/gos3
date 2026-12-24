@@ -17,7 +17,7 @@ import (
 )
 
 func Setup(ctx context.Context, serviceName, serviceVersion string) (func(context.Context) error, error) {
-	var opts []sdktrace.TracerProviderOption
+	opts := make([]sdktrace.TracerProviderOption, 0, 2)
 	switch os.Getenv("GOS3_OTEL_EXPORTER") {
 	case "stdout":
 		exp, err := stdouttrace.New(stdouttrace.WithPrettyPrint())

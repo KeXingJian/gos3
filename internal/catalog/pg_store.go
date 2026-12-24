@@ -395,7 +395,7 @@ func (it *pgIter) fetch(op string) {
 		return
 	}
 	defer rows.Close()
-	var out []pgEntry
+	out := make([]pgEntry, 0, pgBatchSize)
 	var dbMs float64
 	for rows.Next() {
 		var k, v []byte

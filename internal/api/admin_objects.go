@@ -151,7 +151,7 @@ func (h *Handler) adminListObjects(w http.ResponseWriter, r *http.Request, bucke
 		Prefixes    []string     `json:"prefixes"`
 		IsTruncated bool         `json:"isTruncated"`
 		NextMarker  string       `json:"nextMarker,omitempty"`
-	}{Objects: []objectView{}, Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextMarker}
+	}{Objects: make([]objectView, 0, len(res.Objects)), Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextMarker}
 	for _, o := range res.Objects {
 		out.Objects = append(out.Objects, objectView{
 			Key: o.Name, Size: o.Size, ETag: o.ETag, Tags: o.Tags,
@@ -410,7 +410,7 @@ func (h *Handler) adminListVersions(w http.ResponseWriter, r *http.Request, buck
 		IsTruncated         bool          `json:"isTruncated"`
 		NextMarker          string        `json:"nextMarker,omitempty"`
 		NextVersionIDMarker string        `json:"nextVersionIdMarker,omitempty"`
-	}{Objects: []versionView{}, Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextKeyMarker, NextVersionIDMarker: res.NextVersionIDMarker}
+	}{Objects: make([]versionView, 0, len(res.Versions)), Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextKeyMarker, NextVersionIDMarker: res.NextVersionIDMarker}
 	for _, v := range res.Versions {
 		out.Objects = append(out.Objects, versionView{
 			Key: v.Name, Size: v.Size, ETag: v.ETag, Tags: v.Tags,

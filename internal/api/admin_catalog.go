@@ -105,7 +105,7 @@ func (h *Handler) adminCatalogSQL(w http.ResponseWriter, r *http.Request) {
 		filters[i].Limit = catalog.MaxLimit
 	}
 	seen := make(map[string]struct{})
-	var docs []catalog.Doc
+	docs := make([]catalog.Doc, 0, max(query.Filter.Limit, 16))
 	var gen uint64
 	var scan string
 	sqlTags := map[string]string{"op": "catalog_sql"}

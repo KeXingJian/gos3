@@ -413,7 +413,7 @@ func rebuildFromStore(ctx context.Context, st store.Store) RebuildFunc {
 			return err
 		}
 		for _, b := range buckets {
-			var pending []Doc
+			pending := make([]Doc, 0, 4)
 			curKey := ""
 			flush := func() error {
 				for i := len(pending) - 1; i >= 0; i-- {

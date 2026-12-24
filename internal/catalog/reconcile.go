@@ -346,7 +346,7 @@ func (e *Engine) reconcileByScan(ctx context.Context) (int, error) {
 	tail := e.changeLogSeq()
 	startSeq := e.currentSeq()
 
-	var cands []reconcileCandidate
+	cands := make([]reconcileCandidate, 0, 64)
 	err := e.rebuild(func(ev Event) error {
 		if err := ctx.Err(); err != nil {
 			return err
