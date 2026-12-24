@@ -248,7 +248,13 @@ func (e *Engine) applyReconcilePatch(ctx context.Context, src ReconcileSource, b
 		old, exists := e.ix.primary.Get(pk)
 		e.mu.RUnlock()
 		if !exists || !sameDocMeta(old, &info.ObjectInfo) || old.IsLatest != info.IsLatest {
-			ev = Event{Op: OpPut, Doc: docFromObjectInfo(info.ObjectInfo, info.IsLatest)}
+			d := docFromObjectInfo(info.ObjectInfo, info.IsLatest)
+			ev = Event{Op: OpPut, Doc: d}
+			if d.IsLatest {
+				if lister, ok := e.src.(versionLister); ok {
+					ev.OldVersions = oldVersionsOf(ctx, lister, bucket, object, d.VersionID)
+				}
+			}
 			need = true
 		}
 	}

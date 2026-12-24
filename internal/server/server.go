@@ -54,14 +54,16 @@ func (s *Server) SetIAMReplicator(r api.IAMReplicator) {
 }
 
 func isPublicPath(path string) bool {
-	if path == "/healthz" {
-		return true
-	}
-	if strings.HasPrefix(path, "/minio/health/") {
+	if isHealthPath(path) {
 		return true
 	}
 	if strings.HasPrefix(path, "/gos3/admin/") {
 		return true
 	}
 	return path == "/ui" || path == "/ui/"
+}
+
+// isHealthPath 判断是否为存活/就绪/集群健康检查路径。
+func isHealthPath(path string) bool {
+	return path == "/healthz" || strings.HasPrefix(path, "/minio/health/")
 }

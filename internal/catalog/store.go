@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -246,7 +247,9 @@ func (s *Indexed) PutObject(ctx context.Context, bucket, object string, data io.
 	info, err := s.Store.PutObject(ctx, bucket, object, data, size, contentType, userMeta)
 	if err == nil {
 		// 对象已落盘 → 同步建索引（WAL fsync + apply）。
-		if ierr := s.index(ctx, Event{Op: OpPut, Doc: docFromObjectInfo(info, true)}); ierr != nil {
+		d := docFromObjectInfo(info, true)
+		ev := Event{Op: OpPut, Doc: d, OldVersions: s.oldVersions(ctx, bucket, object, d.VersionID)}
+		if ierr := s.index(ctx, ev); ierr != nil {
 			return info, ierr
 		}
 	}
@@ -287,10 +290,11 @@ func (s *Indexed) indexDelete(ctx context.Context, bucket, object string, res st
 		res.VersionID = store.NullVersionID
 	}
 	if res.DeleteMarker {
-		return s.index(ctx, Event{Op: OpPut, Doc: Doc{
+		d := Doc{
 			Bucket: bucket, Key: object, VersionID: res.VersionID,
 			DeleteMarker: true, IsLatest: true, ModTime: time.Now().UTC(),
-		}})
+		}
+		return s.index(ctx, Event{Op: OpPut, Doc: d, OldVersions: s.oldVersions(ctx, bucket, object, res.VersionID)})
 	}
 	return s.index(ctx, Event{Op: OpDel, Doc: Doc{Bucket: bucket, Key: object, VersionID: res.VersionID}})
 }
@@ -314,26 +318,33 @@ func (s *Indexed) DeleteObjectTagging(ctx context.Context, bucket, object, versi
 // 不能先归一化成 "null" —— 版本化桶的最新版本号是随机串而不是 "null"，
 // 归一化后永远匹配不上，标签就再也进不了索引。
 func (s *Indexed) indexTagVersion(ctx context.Context, bucket, object, versionID string) error {
-	var indexErr error
-	walkErr := s.Store.WalkVersions(ctx, bucket, func(v store.VersionInfo) error {
-		if v.Name == object && (versionID == v.VersionID || versionID == "" && v.IsLatest) {
-			d := docFromObjectInfo(v.ObjectInfo, v.IsLatest)
-			if err := s.index(ctx, Event{Op: OpPut, Doc: d}); err != nil && indexErr == nil {
-				indexErr = err
-			}
+	res, err := s.Store.ListVersionsOfObject(ctx, bucket, object)
+	if err != nil {
+		if errors.Is(err, store.ErrObjectNotFound) {
+			return nil
 		}
-		return nil
-	})
-	if indexErr != nil {
-		return indexErr
+		return err
 	}
-	return walkErr
+	for _, v := range res.Versions {
+		if versionID != v.VersionID && !(versionID == "" && v.IsLatest) {
+			continue
+		}
+		d := docFromObjectInfo(v.ObjectInfo, v.IsLatest)
+		ev := Event{Op: OpPut, Doc: d}
+		if d.IsLatest {
+			ev.OldVersions = oldVersionsOfVersions(res.Versions, d.VersionID)
+		}
+		return s.index(ctx, ev)
+	}
+	return nil
 }
 
 func (s *Indexed) CompleteMultipartUpload(ctx context.Context, bucket, object, uploadID string, parts []store.CompletePart) (store.ObjectInfo, error) {
 	info, err := s.Store.CompleteMultipartUpload(ctx, bucket, object, uploadID, parts)
 	if err == nil {
-		if ierr := s.index(ctx, Event{Op: OpPut, Doc: docFromObjectInfo(info, true)}); ierr != nil {
+		d := docFromObjectInfo(info, true)
+		ev := Event{Op: OpPut, Doc: d, OldVersions: s.oldVersions(ctx, bucket, object, d.VersionID)}
+		if ierr := s.index(ctx, ev); ierr != nil {
 			return info, ierr
 		}
 	}
@@ -341,6 +352,40 @@ func (s *Indexed) CompleteMultipartUpload(ctx context.Context, bucket, object, u
 }
 
 // ---- 工具 ----
+
+// versionLister 是 sidecar 的单对象版本查询能力（store.Store 都实现）。
+type versionLister interface {
+	ListVersionsOfObject(ctx context.Context, bucket, object string) (store.ListVersionsResult, error)
+}
+
+// oldVersions 从 sidecar 取该对象除 exceptVersionID 外的所有版本号。
+// 查询失败返回 nil，让索引侧回退到按前缀扫描，保证不会漏清 IsLatest；
+// 对象没有旧版本时返回非 nil 空切片，索引侧可直接跳过 clearLatest。
+func (s *Indexed) oldVersions(ctx context.Context, bucket, object, exceptVersionID string) []string {
+	return oldVersionsOf(ctx, s.Store, bucket, object, exceptVersionID)
+}
+
+func oldVersionsOf(ctx context.Context, st versionLister, bucket, object, exceptVersionID string) []string {
+	res, err := st.ListVersionsOfObject(ctx, bucket, object)
+	if err != nil {
+		return nil
+	}
+	return oldVersionsOfVersions(res.Versions, exceptVersionID)
+}
+
+func oldVersionsOfVersions(versions []store.VersionInfo, exceptVersionID string) []string {
+	out := make([]string, 0, len(versions))
+	for _, v := range versions {
+		vid := v.VersionID
+		if vid == "" {
+			vid = store.NullVersionID
+		}
+		if vid != exceptVersionID {
+			out = append(out, vid)
+		}
+	}
+	return out
+}
 
 func docFromObjectInfo(info store.ObjectInfo, latest bool) Doc {
 	// store 在非版本化 PUT 返回的 ObjectInfo.VersionID 为空串，但 sidecar 存的是 "null"，

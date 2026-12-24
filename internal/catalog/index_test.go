@@ -145,6 +145,74 @@ func TestClearLatestOnNewVersion(t *testing.T) {
 	}
 }
 
+// seekCountingStore 记录主键 Seek 次数，用于断言 clearLatest 不再走范围扫描。
+type seekCountingStore struct {
+	*testStore
+	seeks int
+}
+
+type seekCountingHandle struct {
+	ksHandle
+	seeks *int
+}
+
+func (h seekCountingHandle) Seek(start []byte) iterator {
+	*h.seeks++
+	return h.ksHandle.Seek(start)
+}
+
+func (s *seekCountingStore) ks(k Keyspace) ksHandle {
+	return seekCountingHandle{ksHandle: s.testStore.ks(k), seeks: &s.seeks}
+}
+
+// TestClearLatestUsesSidecarOldVersions 有旧版本时走主键精确 Get，不调用 Seek。
+func TestClearLatestUsesSidecarOldVersions(t *testing.T) {
+	st := &seekCountingStore{testStore: newTestStore()}
+	ix := newMemoryIndex(st, IndexConfig{})
+	ix.apply(Event{Op: OpPut, Doc: mkDoc("b", "k", "v1", 1), OldVersions: []string{}})
+	ix.apply(Event{Op: OpPut, Doc: mkDoc("b", "k", "v2", 2), OldVersions: []string{"v1"}})
+
+	if st.seeks != 0 {
+		t.Fatalf("clearLatest called Seek %d times, want 0", st.seeks)
+	}
+	v1, _ := ix.primary.Get(primaryKey("b", "k", "v1"))
+	v2, _ := ix.primary.Get(primaryKey("b", "k", "v2"))
+	if v1.IsLatest || !v2.IsLatest {
+		t.Fatalf("latest flags wrong: v1=%v v2=%v", v1.IsLatest, v2.IsLatest)
+	}
+}
+
+// TestClearLatestSkipsWithoutOldVersions 新对象没有旧版本时直接跳过清理。
+func TestClearLatestSkipsWithoutOldVersions(t *testing.T) {
+	st := &seekCountingStore{testStore: newTestStore()}
+	ix := newMemoryIndex(st, IndexConfig{})
+	ix.apply(Event{Op: OpPut, Doc: mkDoc("b", "k", "v1", 1), OldVersions: []string{}})
+
+	if st.seeks != 0 {
+		t.Fatalf("clearLatest called Seek %d times, want 0", st.seeks)
+	}
+	if got, ok := ix.primary.Get(primaryKey("b", "k", "v1")); !ok || !got.IsLatest {
+		t.Fatalf("v1 should be latest: ok=%v doc=%+v", ok, got)
+	}
+}
+
+// TestClearLatestFallsBackToSeekWhenOldVersionsUnknown 旧事件（OldVersions=nil）
+// 仍必须正确清理，不能因为缺少 sidecar 信息而漏清。
+func TestClearLatestFallsBackToSeekWhenOldVersionsUnknown(t *testing.T) {
+	st := &seekCountingStore{testStore: newTestStore()}
+	ix := newMemoryIndex(st, IndexConfig{})
+	ix.apply(Event{Op: OpPut, Doc: mkDoc("b", "k", "v1", 1)})
+	ix.apply(Event{Op: OpPut, Doc: mkDoc("b", "k", "v2", 2)})
+
+	if st.seeks == 0 {
+		t.Fatal("fallback clearLatest should call Seek")
+	}
+	v1, _ := ix.primary.Get(primaryKey("b", "k", "v1"))
+	if v1.IsLatest {
+		t.Fatal("v1 should be cleared by fallback scan")
+	}
+}
+
 // TestDeleteLatestPromotesPrevious 删除最新版本后，索引应把上一个版本顶成最新。
 func TestDeleteLatestPromotesPrevious(t *testing.T) {
 	ix := newTestIndex(IndexConfig{})

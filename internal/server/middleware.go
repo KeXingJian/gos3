@@ -66,17 +66,22 @@ func (s *Server) requestID() gin.HandlerFunc {
 	}
 }
 
-// accessLog 记录访问日志。
+// accessLog 记录访问日志。健康检查（心跳）请求降级为 Debug，避免周期刷屏。
 func (s *Server) accessLog() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		c.Next()
-		s.logger.InfoContext(c.Request.Context(), "[gos3: request]",
+		ctx := c.Request.Context()
+		log := s.logger.InfoContext
+		if isHealthPath(c.Request.URL.Path) {
+			log = s.logger.DebugContext
+		}
+		log(ctx, "[gos3: request]",
 			"method", c.Request.Method,
 			"path", c.Request.URL.Path,
 			"status", c.Writer.Status(),
 			"duration", time.Since(start).String(),
-			"request-id", api.GetRequestID(c.Request.Context()),
+			"request-id", api.GetRequestID(ctx),
 		)
 	}
 }
