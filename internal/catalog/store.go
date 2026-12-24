@@ -206,14 +206,14 @@ func (s *Indexed) Dropped() uint64 { return s.indexFailures.Load() }
 func (s *Indexed) Status() Status {
 	st := s.eng.Status()
 	st.Dropped = s.indexFailures.Load()
-	// 写路径同步，队列恒为空：保留字段以兼容既有 JSON 契约。
-	st.Queued = 0
-	st.Capacity = 0
 	if st.Dropped > 0 {
 		st.State = "lagging"
 	}
 	return st
 }
+
+// ApplyStatus 返回轻量级 apply 进度（供压测端等待 apply 队列排空）。
+func (s *Indexed) ApplyStatus() ApplyStatus { return s.eng.ApplyStatus() }
 
 // Rebuild 触发一次全量重建（管理端 reindex）。重建以 sidecar 为真相，
 // 成功后可清空累计 dropped 计数，让 status 从 lagging 回到 ready。

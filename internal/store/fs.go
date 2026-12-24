@@ -430,13 +430,17 @@ func (f *FS) PutObject(ctx context.Context, bucket, object string, data io.Reade
 		return ObjectInfo{}, err
 	}
 
+	modTime := time.Now().UTC()
+	if t, ok := modTimeFromContext(ctx); ok {
+		modTime = t
+	}
 	version := fsVersion{
 		VersionID:    versionID,
 		Size:         written,
 		ETag:         hex.EncodeToString(hash.Sum(nil)),
 		ContentType:  contentType,
 		UserMetadata: userMeta,
-		ModTime:      time.Now().UTC(),
+		ModTime:      modTime,
 	}
 	if err := f.commitVersion(bucket, object, version, tmpName, versionID == NullVersionID); err != nil {
 		return ObjectInfo{}, err

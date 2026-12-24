@@ -22,6 +22,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -86,8 +87,13 @@ func (c *benchClient) createBucket(name string) {
 	}
 }
 
-func (c *benchClient) putObject(bucket, key string, payload []byte, contentType string, meta map[string]string) (int, error) {
+func (c *benchClient) putObject(bucket, key string, payload []byte, contentType string, meta map[string]string, modTime time.Time) (int, error) {
 	u := fmt.Sprintf("/gos3/admin/buckets/%s/objects/%s", url.PathEscape(bucket), url.PathEscape(key))
+	if !modTime.IsZero() {
+		q := url.Values{}
+		q.Set("modTime", modTime.UTC().Format(time.RFC3339Nano))
+		u += "?" + q.Encode()
+	}
 	hdr := map[string]string{"Content-Type": contentType}
 	for k, v := range meta {
 		hdr["X-Amz-Meta-"+k] = v
@@ -123,6 +129,50 @@ func (c *benchClient) sql(query string) (int, error) {
 	return resp.StatusCode, nil
 }
 
+// waitApplyDrain 轮询轻量 apply 状态，等索引队列排空后再开始 query 阶段，
+// 避免查询延迟混入 apply 写锁等待。catalog 未启用（503/404）时直接跳过。
+func (c *benchClient) waitApplyDrain(timeout time.Duration) {
+	if timeout <= 0 {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	started := time.Now()
+	var lastLog time.Time
+	for {
+		resp, err := c.do(http.MethodGet, "/gos3/admin/catalog/status?light=1", nil, nil)
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusNotFound {
+				return
+			}
+			if resp.StatusCode == http.StatusOK {
+				var st struct {
+					AppliedSeq uint64 `json:"appliedSeq"`
+					Seq        uint64 `json:"seq"`
+					Lag        uint64 `json:"lag"`
+					Queued     int    `json:"queued"`
+				}
+				if json.Unmarshal(body, &st) == nil {
+					if st.Lag == 0 && st.Queued == 0 {
+						fmt.Printf("wait-drain: apply drained appliedSeq=%d after %s\n", st.AppliedSeq, time.Since(started).Round(time.Millisecond))
+						return
+					}
+					if time.Since(lastLog) >= 5*time.Second {
+						fmt.Printf("wait-drain: appliedSeq=%d seq=%d lag=%d queued=%d\n", st.AppliedSeq, st.Seq, st.Lag, st.Queued)
+						lastLog = time.Now()
+					}
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			fmt.Fprintf(os.Stderr, "wait-drain: timeout after %s, continue query anyway\n", timeout)
+			return
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
 func (c *benchClient) deleteObject(bucket, key string) (int, error) {
 	u := fmt.Sprintf("/gos3/admin/buckets/%s/objects/%s", url.PathEscape(bucket), url.PathEscape(key))
 	resp, err := c.do(http.MethodDelete, u, nil, nil)
@@ -144,9 +194,9 @@ func observe(tags map[string]string, d time.Duration, ok bool) {
 
 // ---- 阶段 ----
 
-func runSeed(c *benchClient, bucket string, count, concurrency, minSize, maxSize int, seed uint64, keyPrefix string) {
+func runSeed(c *benchClient, bucket string, count, concurrency int, seed uint64, keyPrefix string, modRange time.Duration, now time.Time) {
 	c.createBucket(bucket)
-	payload := make([]byte, maxSize)
+	payload := make([]byte, maxBenchObjectSize)
 	fillPayload(payload, 42)
 
 	var keySeq atomic.Int64
@@ -161,12 +211,14 @@ func runSeed(c *benchClient, bucket string, count, concurrency, minSize, maxSize
 					return
 				}
 				key := seedKey(seed, n, keyPrefix)
-				// size 由 (seed, n) 单独派生，worker 抢到哪个 n 不影响其大小。
-				size := randInt(objectRand(seed, n), minSize, maxSize)
+				// size/modTime 由 (seed, n) 单独派生，worker 抢到哪个 n 不影响结果。
+				r := objectRand(seed, n)
+				size := benchObjectSize(r)
+				modTime := benchModTime(r, now, modRange)
 				ct := contentTypeSet[n%int64(len(contentTypeSet))]
 				meta := map[string]string{"owner": fmt.Sprintf("user%d", n%10), "project": fmt.Sprintf("proj%d", n%5)}
 				start := time.Now()
-				code, err := c.putObject(bucket, key, payload[:size], ct, meta)
+				code, err := c.putObject(bucket, key, payload[:size], ct, meta, modTime)
 				tags := map[string]string{"op": "seed"}
 				metrics.Observe("bench_client", tags, time.Since(start))
 				if err != nil || code != http.StatusOK {
@@ -181,8 +233,8 @@ func runSeed(c *benchClient, bucket string, count, concurrency, minSize, maxSize
 	fmt.Printf("seed: %d objects uploaded\n", count)
 }
 
-func runPut(c *benchClient, bucket string, count, concurrency, minSize, maxSize int, seed uint64, keyPrefix string) {
-	payload := make([]byte, maxSize)
+func runPut(c *benchClient, bucket string, count, concurrency int, seed uint64, keyPrefix string, modRange time.Duration, now time.Time) {
+	payload := make([]byte, maxBenchObjectSize)
 	fillPayload(payload, 1)
 
 	var ops, errors, bytesN atomic.Int64
@@ -205,11 +257,12 @@ func runPut(c *benchClient, bucket string, count, concurrency, minSize, maxSize 
 				if keyPrefix != "" {
 					key = fmt.Sprintf("%08x-%s-put-%08d", pref, keyPrefix, n)
 				}
-				size := randInt(r, minSize, maxSize)
+				size := benchObjectSize(r)
+				modTime := benchModTime(r, now, modRange)
 				ct := contentTypeSet[r.IntN(len(contentTypeSet))]
 				meta := map[string]string{"owner": fmt.Sprintf("user%d", r.IntN(10))}
 				start := time.Now()
-				code, err := c.putObject(bucket, key, payload[:size], ct, meta)
+				code, err := c.putObject(bucket, key, payload[:size], ct, meta, modTime)
 				tags := map[string]string{"op": "put"}
 				metrics.Observe("bench_client", tags, time.Since(start))
 				ops.Add(1)
@@ -356,11 +409,35 @@ func seedKey(seed uint64, n int64, keyPrefix string) string {
 	return fmt.Sprintf("%08x-%s-obj-%08d", prefix, keyPrefix, n)
 }
 
-func randInt(r *rand.Rand, lo, hi int) int {
-	if hi <= lo {
-		return lo
+// 大小档位边界，与 catalog.sizeBucket 对齐：
+//
+//	档位 0: <1KB；档位 1: 1KB~<1MB；档位 2: 1MB~<64MB，但压测只在 1~2MB 生成。
+const (
+	benchSizeTier0Max  = 1 << 10
+	benchSizeTier1Max  = 1 << 20
+	maxBenchObjectSize = benchSizeTier1Max
+)
+
+// benchObjectSize 先等概率命中大小档位（0/1/2），再在档位内生成随机字节数。
+// 直接按字节在 [min,max] 均匀采样会让最大档位淹没小对象，先选档位可保证三档都有覆盖。
+func benchObjectSize(r *rand.Rand) int {
+	switch r.IntN(3) {
+	case 0:
+		return 1 + r.IntN(benchSizeTier0Max-1)
+	case 1:
+		return benchSizeTier0Max + r.IntN(benchSizeTier1Max-benchSizeTier0Max)
+	default:
+		return benchSizeTier0Max + r.IntN(benchSizeTier1Max-benchSizeTier0Max)
 	}
-	return lo + r.IntN(hi-lo+1)
+}
+
+// benchModTime 在 [now-span, now] 内按随机流确定性生成修改时间；span<=0 表示使用服务端当前时间。
+func benchModTime(r *rand.Rand, now time.Time, span time.Duration) time.Time {
+	if span <= 0 {
+		return time.Time{}
+	}
+	off := time.Duration(r.Uint64() % uint64(span))
+	return now.Add(-span + off).UTC()
 }
 
 // fillPayload 用确定性模式填充 payload，对象内容对索引指标无影响。
@@ -402,8 +479,8 @@ func main() {
 	influxOrg := flag.String("influx-org", "spring-watch", "InfluxDB org")
 	influxBucket := flag.String("influx-bucket", "metrics", "InfluxDB bucket")
 	influxToken := flag.String("influx-token", "sw-token-2024", "InfluxDB token")
-	minSize := flag.Int("min-size", 1024, "min object bytes")
-	maxSize := flag.Int("max-size", 65536, "max object bytes")
+	modTimeRange := flag.Duration("modtime-range", 0, "generate object modTime uniformly in [now-range, now] (0 = server current time)")
+	waitDrain := flag.Duration("wait-drain", 30*time.Minute, "wait for catalog apply queue to drain before query phase (<=0 disables)")
 	round := flag.String("round", "", "round label for metrics (e.g. r1)")
 	seed := flag.Uint64("seed", 1, "fixed workload seed (same across engines for identical IO pressure)")
 	keyPrefixFlag := flag.String("key-prefix", "", "key namespace prefix for accumulating datasets across repeated runs (empty = unique per run)")
@@ -431,14 +508,16 @@ func main() {
 		defer flusher.Stop()
 	}
 
+	now := time.Now().UTC()
 	phases := parsePhases(*phase)
 	if phases["seed"] {
-		runSeed(c, *bucket, *count, *concurrency, *minSize, *maxSize, *seed, keyPrefix)
+		runSeed(c, *bucket, *count, *concurrency, *seed, keyPrefix, *modTimeRange, now)
 	}
 	if phases["put"] {
-		runPut(c, *bucket, *count, *concurrency, *minSize, *maxSize, *seed, keyPrefix)
+		runPut(c, *bucket, *count, *concurrency, *seed, keyPrefix, *modTimeRange, now)
 	}
 	if phases["query"] {
+		c.waitApplyDrain(*waitDrain)
 		runQuery(c, *bucket, *duration, *concurrency, *seed, keyPrefix)
 	}
 	if phases["delete"] {

@@ -85,6 +85,23 @@ func newOptions(opts []Option) options {
 	return o
 }
 
+// modTimeCtxKey 是 PutObject 上下文中覆盖 ModTime 的键（压测/管理接口用）。
+type modTimeCtxKey struct{}
+
+// WithModTime 让本次 PutObject 使用指定的修改时间，而不是服务端当前时间。
+// 仅管理端压测等内部路径使用；未设置时服务端仍取 time.Now()。
+func WithModTime(ctx context.Context, t time.Time) context.Context {
+	return context.WithValue(ctx, modTimeCtxKey{}, t)
+}
+
+func modTimeFromContext(ctx context.Context) (time.Time, bool) {
+	t, ok := ctx.Value(modTimeCtxKey{}).(time.Time)
+	if !ok || t.IsZero() {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
+}
+
 // NormalizeVersioning 把外部输入的版本控制状态归一化到内部常量。
 // 额外接受 Disabled/off/false 等写法，便于命令行直接使用。
 func NormalizeVersioning(s string) (string, error) {

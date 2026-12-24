@@ -229,21 +229,21 @@ services:
       - -bucket
       - ${BENCH_BUCKET:-bench}
       - -count
-      - "${BENCH_COUNT:-10000}"
+      - "${BENCH_COUNT:-100000}"
       - -concurrency
       - "${BENCH_CONCURRENCY:-16}"
       - -duration
-      - "${BENCH_DURATION:-30s}"
-      - -min-size
-      - "${BENCH_MIN_SIZE:-1024}"
-      - -max-size
-      - "${BENCH_MAX_SIZE:-65536}"
+      - "${BENCH_DURATION:-300s}"
+      - -modtime-range
+      - "${BENCH_MODTIME_RANGE:-0}"
       - -seed
       - "${BENCH_SEED:-1}"
       - -key-prefix
       - "${BENCH_KEY_PREFIX:-}"
       - -phase
       - "${BENCH_PHASE:-seed,put,query}"
+      - -wait-drain
+      - "${BENCH_WAIT_DRAIN:-30m}"
     depends_on:
       gos3-lsm:
         condition: service_healthy
@@ -273,21 +273,21 @@ services:
       - -bucket
       - ${BENCH_BUCKET:-bench}
       - -count
-      - "${BENCH_COUNT:-10000}"
+      - "${BENCH_COUNT:-100000}"
       - -concurrency
       - "${BENCH_CONCURRENCY:-16}"
       - -duration
-      - "${BENCH_DURATION:-30s}"
-      - -min-size
-      - "${BENCH_MIN_SIZE:-1024}"
-      - -max-size
-      - "${BENCH_MAX_SIZE:-65536}"
+      - "${BENCH_DURATION:-300s}"
+      - -modtime-range
+      - "${BENCH_MODTIME_RANGE:-0}"
       - -seed
       - "${BENCH_SEED:-1}"
       - -key-prefix
       - "${BENCH_KEY_PREFIX:-}"
       - -phase
       - "${BENCH_PHASE:-seed,put,query}"
+      - -wait-drain
+      - "${BENCH_WAIT_DRAIN:-30m}"
     depends_on:
       gos3-btree:
         condition: service_healthy

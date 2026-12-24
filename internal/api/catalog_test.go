@@ -35,6 +35,10 @@ func (f *fakeCatalog) Stats(opts catalog.StatsOptions) (catalog.StatsResult, err
 
 func (f *fakeCatalog) Status() catalog.Status { return f.status }
 
+func (f *fakeCatalog) ApplyStatus() catalog.ApplyStatus {
+	return catalog.ApplyStatus{AppliedSeq: f.status.AppliedSeq, Lag: f.status.Lag, Queued: f.status.Queued}
+}
+
 func (f *fakeCatalog) Rebuild() error {
 	f.rebuilt = true
 	return f.rebuildErr

@@ -44,6 +44,7 @@ type CatalogService interface {
 	Search(catalog.Filter) (catalog.SearchResult, error)
 	Stats(catalog.StatsOptions) (catalog.StatsResult, error)
 	Status() catalog.Status
+	ApplyStatus() catalog.ApplyStatus
 	Rebuild() error
 	// List 从内存索引列出对象（管理端 bucket 浏览用），语义对齐 store.ListObjects。
 	List(bucket string, opts store.ListOptions) store.ListObjectsResult

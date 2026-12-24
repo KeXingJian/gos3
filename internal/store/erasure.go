@@ -1337,6 +1337,10 @@ func (e *Erasure) putBytes(ctx context.Context, bucket, object, versionID string
 	if err != nil {
 		return ObjectInfo{}, err
 	}
+	modTime := time.Now().UTC()
+	if t, ok := modTimeFromContext(ctx); ok {
+		modTime = t
+	}
 	version := fsVersion{
 		VersionID:    versionID,
 		DataID:       dataID,
@@ -1344,7 +1348,7 @@ func (e *Erasure) putBytes(ctx context.Context, bucket, object, versionID string
 		ETag:         etag,
 		ContentType:  contentType,
 		UserMetadata: userMeta,
-		ModTime:      time.Now().UTC(),
+		ModTime:      modTime,
 		// 普通 PUT 就是一个 part；与分片上传完成后的对象布局保持一致（数据目录下 part.<n>）
 		Parts: []fsPartRef{{Number: 1, Size: int64(len(raw)), ETag: etag}},
 	}

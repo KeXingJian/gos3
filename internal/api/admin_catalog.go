@@ -195,6 +195,10 @@ func (h *Handler) adminCatalogStatus(w http.ResponseWriter, r *http.Request) {
 	if !h.catalogReady(w) {
 		return
 	}
+	if r.URL.Query().Get("light") == "1" {
+		writeJSONStatus(w, http.StatusOK, h.Catalog.ApplyStatus())
+		return
+	}
 	writeJSONStatus(w, http.StatusOK, h.Catalog.Status())
 }
 

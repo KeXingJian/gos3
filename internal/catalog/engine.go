@@ -49,11 +49,14 @@ type Config struct {
 type Status struct {
 	Docs       int    `json:"docs"`
 	AppliedSeq uint64 `json:"appliedSeq"`
-	Gen        uint64 `json:"gen"`
-	Dropped    uint64 `json:"dropped"`
-	Queued     int    `json:"queued"`
-	Capacity   int    `json:"capacity"`
-	State      string `json:"state"`
+	// Seq 是已分配的最大事件号；Lag = Seq - AppliedSeq 表示尚未 apply 的事件数。
+	Seq      uint64 `json:"seq"`
+	Lag      uint64 `json:"lag"`
+	Gen      uint64 `json:"gen"`
+	Dropped  uint64 `json:"dropped"`
+	Queued   int    `json:"queued"`
+	Capacity int    `json:"capacity"`
+	State    string `json:"state"`
 	// 以下字段服务引擎级对照实验的空间与访问模式维度。
 	DiskBytes   int64  `json:"diskBytes"`   // 索引目录（WAL + 快照 + 后端文件）总字节
 	SnapBytes   int64  `json:"snapBytes"`   // 当前快照文件字节
@@ -210,18 +213,39 @@ func (e *Engine) applyLoop() {
 
 const applyBatchMax = 256
 
-// collectApplyBatch 把队列里已经到达的事件攒成一批；只有事务型后端才攒批，
+// applyBatchLinger 是事务型后端在攒批时的短 linger 窗口：从收到第一条事件起
+// 最多再等这么久，尽量把随后到达的事件并进同一批，摊薄事务 commit/fsync 成本。
+// 窗口很短，避免明显增加 apply 延迟；调大能提高批量但会拉长单批等待。
+const applyBatchLinger = 2 * time.Millisecond
+
+// collectApplyBatch 把队列里的事件攒成一批；只有事务型后端才攒批，
 // 进程内后端保持逐条 apply 的原有行为。
+//
+// 事务型后端先非阻塞排空队列已有事件，队列暂时为空时在 applyBatchLinger
+// 窗口内等待下一条事件到达；攒满 applyBatchMax 或窗口到期即返回。
 func (e *Engine) collectApplyBatch(first Event) []Event {
-	evs := []Event{first}
+	evs := make([]Event, 1, applyBatchMax)
+	evs[0] = first
 	if _, ok := e.store.(batchStore); !ok {
 		return evs
 	}
+	linger := time.NewTimer(applyBatchLinger)
+	defer linger.Stop()
 	for len(evs) < applyBatchMax {
+		// 先尽量不等待地把队列里已有事件并入当前批。
 		select {
 		case ev := <-e.applyQ:
 			evs = append(evs, ev)
+			continue
 		default:
+		}
+		// 队列暂空：在剩余 linger 窗口里等下一批事件，窗口到期即提交本批。
+		select {
+		case ev := <-e.applyQ:
+			evs = append(evs, ev)
+		case <-linger.C:
+			return evs
+		case <-e.applyStop:
 			return evs
 		}
 	}
@@ -940,6 +964,39 @@ func (e *Engine) drainApply() {
 	}
 }
 
+// ApplyStatus 是轻量级的 apply 队列状态（不计算 Docs/Len，避免 PG 上触发 count(*)）。
+type ApplyStatus struct {
+	AppliedSeq uint64 `json:"appliedSeq"`
+	Seq        uint64 `json:"seq"`
+	Lag        uint64 `json:"lag"`
+	Queued     int    `json:"queued"`
+	Capacity   int    `json:"capacity"`
+}
+
+// ApplyStatus 返回当前已 apply 进度与队列积压（不依赖后端 Len）。
+func (e *Engine) ApplyStatus() ApplyStatus {
+	e.seqMu.Lock()
+	allocated := e.seq
+	e.seqMu.Unlock()
+	e.mu.RLock()
+	applied := uint64(0)
+	if e.ix != nil {
+		applied = e.ix.appliedSeq
+	}
+	e.mu.RUnlock()
+	lag := uint64(0)
+	if allocated > applied {
+		lag = allocated - applied
+	}
+	return ApplyStatus{
+		AppliedSeq: applied,
+		Seq:        allocated,
+		Lag:        lag,
+		Queued:     len(e.applyQ),
+		Capacity:   cap(e.applyQ),
+	}
+}
+
 // View 返回内存索引。仅供同包测试/诊断使用：返回后引擎仍可能并发写，
 // 调用方不能在无锁状态下访问；线上查询请走 Search/Stats。
 func (e *Engine) View() *memoryIndex { return e.ix }
@@ -955,10 +1012,21 @@ func (e *Engine) Status() Status {
 	if e.wal != nil {
 		pending = e.wal.Pending()
 	}
+	e.seqMu.Lock()
+	allocated := e.seq
+	e.seqMu.Unlock()
+	lag := uint64(0)
+	if allocated > e.ix.appliedSeq {
+		lag = allocated - e.ix.appliedSeq
+	}
 	st := Status{
 		Docs:        e.ix.Len(),
 		AppliedSeq:  e.ix.appliedSeq,
+		Seq:         allocated,
+		Lag:         lag,
 		Gen:         e.gen,
+		Queued:      len(e.applyQ),
+		Capacity:    cap(e.applyQ),
 		State:       "ready",
 		DiskBytes:   diskBytes,
 		SnapBytes:   snapBytes,
