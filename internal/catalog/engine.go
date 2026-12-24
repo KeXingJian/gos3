@@ -556,7 +556,13 @@ func (e *Engine) replayWAL(appliedSeq uint64) error {
 	if err != nil {
 		return err
 	}
-	return flushBatch()
+	if err := flushBatch(); err != nil {
+		return err
+	}
+	// 重放的是「上次快照之后」的 WAL 记录；计入 walDocs 才能让后续
+	// 自动快照及时把快照推进到最新 seq 并回收旧段，而不是继续停留在旧快照。
+	e.walDocs = replayed
+	return nil
 }
 
 // fullRebuild 以 sidecar 为唯一真相全量重建：新 gen 快照 + 清旧段 + 换新 WAL。

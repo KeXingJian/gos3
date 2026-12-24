@@ -111,6 +111,13 @@ func NewWal(dir string, gen uint64, cfg WalConfig) (*Wal, error) {
 	if len(nums) > 0 {
 		w.nextNum = nums[len(nums)-1] + 1
 	}
+	// 清理上次进程异常退出留下的空段：空段没有任何可重放记录，
+	// 但 TruncateThrough 按 lastSeq 判定时无法覆盖它们，会在目录里永久堆积。
+	for _, n := range nums {
+		if info, err := os.Stat(w.segFileName(n)); err == nil && info.Size() == 0 {
+			_ = os.Remove(w.segFileName(n))
+		}
+	}
 	if err := w.openSegmentLocked(); err != nil {
 		return nil, err
 	}
@@ -423,6 +430,11 @@ func (w *Wal) TruncateThrough(maxSeq uint64) error {
 		return err
 	}
 	for _, n := range nums {
+		// 当前段仍被打开写；即使内容都 <= maxSeq 也不能删除，
+		// 否则后续 Append 会写进已 unlink 的文件，重启后数据丢失。
+		if n == w.curNum {
+			continue
+		}
 		last, ok, err := w.segmentLastSeq(n)
 		if err != nil {
 			return err
@@ -448,6 +460,7 @@ func (w *Wal) TruncateThrough(maxSeq uint64) error {
 
 // segmentLastSeq 读出指定段的最后一条 seq。
 //
+// ok=true 表示可回收（空段，或成功解析出最后一条记录）；
 // ok=false 表示该段不存在或内容不完整（无法判定），此时不应删除。
 func (w *Wal) segmentLastSeq(num int) (lastSeq uint64, ok bool, err error) {
 	data, err := os.ReadFile(w.segFileName(num))
@@ -456,6 +469,10 @@ func (w *Wal) segmentLastSeq(num int) (lastSeq uint64, ok bool, err error) {
 			return 0, false, nil
 		}
 		return 0, false, err
+	}
+	if len(data) == 0 {
+		// 空段：不含任何记录，可安全回收。
+		return 0, true, nil
 	}
 	rest := data
 	for len(rest) > 0 {
