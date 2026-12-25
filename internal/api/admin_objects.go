@@ -121,6 +121,11 @@ func (h *Handler) adminListObjects(w http.ResponseWriter, r *http.Request, bucke
 		// 版本游标：与 marker 配合，从同一 key 内的下一个版本继续。
 		VersionIDMarker: q.Get("versionIdMarker"),
 	}
+	if s := q.Get("offset"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			opts.Offset = n
+		}
+	}
 	// ?versions=true 时列出对象的所有版本（含删除标记），供 UI 展示版本历史。
 	if allVersions, err := strconv.ParseBool(q.Get("versions")); err == nil && allVersions {
 		h.adminListVersions(w, r, bucket, opts)

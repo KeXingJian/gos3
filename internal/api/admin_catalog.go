@@ -261,6 +261,13 @@ func parseCatalogFilter(q url.Values) (catalog.Filter, error) {
 		}
 		f.Limit = n
 	}
+	if s := q.Get("offset"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 {
+			return f, catalog.ErrInvalidFilter
+		}
+		f.Offset = n
+	}
 
 	var err error
 	if f.AllVersions, err = parseCatalogBool(q.Get("versions")); err != nil {

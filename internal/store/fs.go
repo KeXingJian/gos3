@@ -818,8 +818,17 @@ func paginateObjects(items []listObjectItem, opts ListOptions) ListObjectsResult
 	result.Objects = make([]ObjectInfo, 0, capHint)
 	result.CommonPrefixes = make([]string, 0, capHint)
 	lastMarker := ""
+	offset := opts.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	skipped := 0
 	for _, e := range entries {
 		if opts.Marker != "" && e.sortKey <= opts.Marker {
+			continue
+		}
+		if skipped < offset {
+			skipped++
 			continue
 		}
 		if len(result.Objects)+len(result.CommonPrefixes) >= max {
@@ -895,7 +904,12 @@ func buildVersionsResult(metas []objectMetaEntry, bucket string, opts ListOption
 		CommonPrefixes: make([]string, 0, capHint),
 	}
 	seenPrefix := make(map[string]struct{})
+	offset := opts.Offset
+	if offset < 0 {
+		offset = 0
+	}
 	count := 0
+	offsetSkipped := 0
 	lastKey, lastVersion := "", ""
 	for _, entry := range metas {
 		if !strings.HasPrefix(entry.key, opts.Prefix) {
@@ -914,6 +928,11 @@ func buildVersionsResult(metas []objectMetaEntry, bucket string, opts ListOption
 			if idx := strings.Index(rest, opts.Delimiter); idx >= 0 {
 				cp := opts.Prefix + rest[:idx+len(opts.Delimiter)]
 				if _, ok := seenPrefix[cp]; ok {
+					continue
+				}
+				if offsetSkipped < offset {
+					seenPrefix[cp] = struct{}{}
+					offsetSkipped++
 					continue
 				}
 				if count >= max {
@@ -938,6 +957,10 @@ func buildVersionsResult(metas []objectMetaEntry, bucket string, opts ListOption
 				if !versionPassed(entry.meta.Versions, i, opts.VersionIDMarker) {
 					continue
 				}
+			}
+			if offsetSkipped < offset {
+				offsetSkipped++
+				continue
 			}
 			if count >= max {
 				result.IsTruncated = true

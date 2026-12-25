@@ -118,6 +118,10 @@ services:
       - -catalog
       - -catalog-engine
       - lsm
+      - -catalog-meta-whitelist
+      - "${CATALOG_META_WHITELIST:-owner,project}"
+      - -catalog-tag-whitelist
+      - "${CATALOG_TAG_WHITELIST:-env}"
       - -catalog-snap-docs
       - "${BENCH_SNAP_DOCS:-20000}"
       - -address
@@ -164,6 +168,10 @@ services:
       - -catalog
       - -catalog-engine
       - pg
+      - -catalog-meta-whitelist
+      - "${CATALOG_META_WHITELIST:-owner,project}"
+      - -catalog-tag-whitelist
+      - "${CATALOG_TAG_WHITELIST:-env}"
       - -catalog-pg-dsn
       - "host=/var/run/postgresql user=gos3 password=gos3 dbname=gos3 sslmode=disable"
       - -catalog-snap-docs
