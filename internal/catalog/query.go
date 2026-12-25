@@ -266,15 +266,49 @@ func (ix *memoryIndex) search(f Filter, gen uint64) (SearchResult, error) {
 		metrics.Observe("gos3_catalog", searchScanTags[scan], time.Since(start))
 	} else {
 		// 时间 / 大小分档索引只是「按时间序 / 按分档序」有序，与主键序不一致，
-		// 必须物化命中集后统一按主键排序，才能保证分页游标稳定。
-		matched := make([]queryDoc, 0, max(f.Limit, 16))
+		// 必须按主键排序后才能保证分页游标稳定。
+		//
+		// 但索引命中可能非常密集（如 time_range 覆盖全量、size_range 覆盖大部分对象）：
+		// 把全部命中物化再排序是 O(N)，两套后端都会退化成秒级。这里先给二级索引
+		// 扫描设一个小预算：预算内扫完就排序返回；超预算说明命中很密集，改为按主键
+		// 顺序扫描并提前过滤，凑够 limit+1 条立即停（O(limit) 而非 O(N)）。
+		// 稀疏命中仍走索引，不会为了早停浪费全表扫描。
+		const unorderedScanBudgetMin = 256
+		budget := max(f.Limit*4, unorderedScanBudgetMin)
+		matched := make([]queryDoc, 0, min(budget, max(f.Limit, 16)))
+		aborted := false
 		iter(func(d *Doc) bool {
+			if res.Scanned >= budget {
+				aborted = true
+				return false
+			}
 			res.Scanned++
 			if f.match(d) {
 				matched = append(matched, queryDoc{pk: docPK(d), doc: d})
 			}
 			return true
 		})
+		if aborted {
+			// 命中密集：放弃二级索引候选集，沿主键有序扫描并过滤。
+			// 主键扫描天然满足分页顺序，且凑够 limit+1 条即停。
+			matched = matched[:0]
+			prefix := keyPrefix(f.Bucket, f.Prefix)
+			startKey := prefix
+			if tokenPK != nil && bytes.Compare(tokenPK, startKey) > 0 {
+				startKey = tokenPK
+			}
+			scanPrimary(ix.primary, startKey, prefix)(func(d *Doc) bool {
+				res.Scanned++
+				if tokenPK != nil && pkCompare(d, tokenPK) <= 0 {
+					return true
+				}
+				if !f.match(d) {
+					return true
+				}
+				matched = append(matched, queryDoc{pk: docPK(d), doc: d})
+				return len(matched) <= f.Limit
+			})
+		}
 		scanCost := time.Since(start)
 		metrics.Observe("gos3_catalog", searchScanTags[scan], scanCost)
 

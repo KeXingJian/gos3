@@ -192,3 +192,93 @@ func TestSearchSizeIndexStillSorted(t *testing.T) {
 		}
 	}
 }
+
+// TestSearchDenseUnorderedFallsBackToPrimaryScan 验证命中密集的 size/time 查询
+// 不会全量物化排序，而是回退到主键有序扫描并在 limit+1 处早停。
+func TestSearchDenseUnorderedFallsBackToPrimaryScan(t *testing.T) {
+	const n = 5000
+	base := time.Unix(1700000000, 0).UTC()
+	for _, tc := range []struct {
+		name string
+		f    Filter
+	}{
+		{name: "size", f: Filter{Bucket: "b", MinSize: 1024, MinSizeSet: true, Limit: 10}},
+		{name: "time", f: Filter{Bucket: "b", After: base.Add(-time.Hour), Limit: 10}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ix := newTestIndex(IndexConfig{})
+			for i := 0; i < n; i++ {
+				d := Doc{
+					Bucket: "b", Key: fmt.Sprintf("obj-%05d", (i*7919)%n), VersionID: "null",
+					IsLatest: true, Size: 2048, ContentType: "image/jpeg", ModTime: base,
+				}
+				d.Seq = uint64(i + 1)
+				ix.apply(Event{Op: OpPut, Doc: d})
+			}
+			res, err := ix.search(tc.f, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Scan != "index" {
+				t.Fatalf("scan = %q, want index", res.Scan)
+			}
+			if len(res.Docs) != 10 || !res.Truncated {
+				t.Fatalf("docs=%d truncated=%v", len(res.Docs), res.Truncated)
+			}
+			for i, d := range res.Docs {
+				want := fmt.Sprintf("obj-%05d", i)
+				if d.Key != want {
+					t.Fatalf("doc[%d] = %q, want %q", i, d.Key, want)
+				}
+			}
+			// 预算 256 + 回退主键扫描 limit+1 条；旧实现会扫满 5000 条。
+			if res.Scanned > 256+11 {
+				t.Fatalf("scanned = %d, want bounded early stop", res.Scanned)
+			}
+		})
+	}
+}
+
+// TestSearchDenseUnorderedPagination 验证回退到主键扫描后分页仍按主键升序、不重不漏。
+func TestSearchDenseUnorderedPagination(t *testing.T) {
+	const n = 300
+	base := time.Unix(1700000000, 0).UTC()
+	ix := newTestIndex(IndexConfig{})
+	for i := 0; i < n; i++ {
+		d := Doc{
+			Bucket: "b", Key: fmt.Sprintf("obj-%05d", (i*7919)%n), VersionID: "null",
+			IsLatest: true, Size: 2048, ContentType: "image/jpeg", ModTime: base,
+		}
+		d.Seq = uint64(i + 1)
+		ix.apply(Event{Op: OpPut, Doc: d})
+	}
+	var got []string
+	token := ""
+	for page := 0; page < n; page++ {
+		res, err := ix.search(Filter{
+			Bucket: "b", MinSize: 1024, MinSizeSet: true, Limit: 7, Token: token,
+		}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range res.Docs {
+			got = append(got, d.Key)
+		}
+		if !res.Truncated {
+			break
+		}
+		token = res.NextToken
+		if token == "" {
+			t.Fatal("truncated page without token")
+		}
+	}
+	if len(got) != n {
+		t.Fatalf("got %d docs, want %d", len(got), n)
+	}
+	for i, k := range got {
+		want := fmt.Sprintf("obj-%05d", i)
+		if k != want {
+			t.Fatalf("key[%d] = %q, want %q", i, k, want)
+		}
+	}
+}

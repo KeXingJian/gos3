@@ -98,8 +98,9 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "${PG_CPUS:-2.0}"
-          memory: 1G
+          # Align with gos3-btree server (4 CPU / 2G) so PG is not CPU-throttled.
+          cpus: "${PG_CPUS:-4.0}"
+          memory: 2G
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U gos3 -d gos3 && psql -U gos3 -d gos3 -tAc 'SELECT 1' >/dev/null 2>&1"]
       interval: 2s
@@ -233,7 +234,7 @@ services:
       - -concurrency
       - "${BENCH_CONCURRENCY:-16}"
       - -duration
-      - "${BENCH_DURATION:-300s}"
+      - "${BENCH_DURATION:-120s}"
       - -modtime-range
       - "${BENCH_MODTIME_RANGE:-0}"
       - -seed
@@ -241,7 +242,7 @@ services:
       - -key-prefix
       - "${BENCH_KEY_PREFIX:-}"
       - -phase
-      - "${BENCH_PHASE:-seed,put,query}"
+      - "${BENCH_PHASE:-query}"
       - -wait-drain
       - "${BENCH_WAIT_DRAIN:-30m}"
     depends_on:
@@ -277,7 +278,7 @@ services:
       - -concurrency
       - "${BENCH_CONCURRENCY:-16}"
       - -duration
-      - "${BENCH_DURATION:-300s}"
+      - "${BENCH_DURATION:-120s}"
       - -modtime-range
       - "${BENCH_MODTIME_RANGE:-0}"
       - -seed
@@ -285,7 +286,7 @@ services:
       - -key-prefix
       - "${BENCH_KEY_PREFIX:-}"
       - -phase
-      - "${BENCH_PHASE:-seed,put,query}"
+      - "${BENCH_PHASE:-query}"
       - -wait-drain
       - "${BENCH_WAIT_DRAIN:-30m}"
     depends_on:

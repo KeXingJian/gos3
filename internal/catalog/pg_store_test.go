@@ -53,7 +53,7 @@ func TestPGStoreKVAndBatchIter(t *testing.T) {
 		t.Fatalf("updated size=%d", got.Size)
 	}
 
-	const n = 600 // 跨过 pgBatchSize=512，覆盖 keyset 分页
+	const n = 600 // 跨过多轮自适应批量（32→96→288→512），覆盖 keyset 分页
 	for i := 0; i < n; i++ {
 		k := []byte(fmt.Sprintf("m-%04d", i))
 		if _, _ = h.Upsert(k, pgTestDoc(string(k), i)); false {

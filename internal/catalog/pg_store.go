@@ -27,9 +27,15 @@ import (
 //   - 每条 SQL 内用 clock_timestamp() 包裹实际执行区间，返回 db_ms；
 //   - 客户端只把 db_ms（不含 gos3<->PG 的 socket/TCP 往返等待）记入
 //     catalog_backend 指标；这样比较的是数据库服务端执行时间。
-//   - 读路径的 Seek 采用 keyset 批量预取，避免每条 Next 一次网络往返。
+//   - 读路径的 Seek 采用 keyset 懒预取：首批只取少量行（避免点查/小查询也
+//     白付 512 行扫描与解码成本），耗尽后按需扩张，上限 pgBatchSize。
 
-const pgBatchSize = 512
+const (
+	// pgBatchInitial 是 Seek 首批预取行数：小查询通常只消费前几条。
+	pgBatchInitial = 32
+	// pgBatchSize 是单次预取上限，避免大范围扫描产生过多网络往返。
+	pgBatchSize = 512
+)
 
 type pgStore struct {
 	pool *pgxpool.Pool
@@ -332,11 +338,13 @@ func (h *pgKS) Len() int {
 	return int(n)
 }
 
+// 用一次性 InitPlan 强制在扫描前采样 t0，替代 FROM catalog_kv, t0 的
+// 逐行交叉连接（原写法会输出 512 次 CTE Scan on t0）。
 const pgSeekSQL = `
 WITH t0 AS MATERIALIZED (SELECT clock_timestamp() AS ts),
      r AS MATERIALIZED (
-       SELECT k, v FROM catalog_kv, t0
-       WHERE ks = $1 AND k >= $2
+       SELECT k, v FROM catalog_kv
+       WHERE ks = $1 AND k >= $2 AND (SELECT ts FROM t0) IS NOT NULL
        ORDER BY k LIMIT $3
      )
 SELECT k, v,
@@ -346,8 +354,8 @@ FROM r ORDER BY k`
 const pgNextBatchSQL = `
 WITH t0 AS MATERIALIZED (SELECT clock_timestamp() AS ts),
      r AS MATERIALIZED (
-       SELECT k, v FROM catalog_kv, t0
-       WHERE ks = $1 AND k > $2
+       SELECT k, v FROM catalog_kv
+       WHERE ks = $1 AND k > $2 AND (SELECT ts FROM t0) IS NOT NULL
        ORDER BY k LIMIT $3
      )
 SELECT k, v,
@@ -364,6 +372,8 @@ type pgIter struct {
 	strict  bool
 	started bool
 	done    bool
+	// batch 是下一次预取的行数，首批 pgBatchInitial，后续按需扩张至 pgBatchSize。
+	batch int
 }
 
 type pgEntry struct {
@@ -372,7 +382,13 @@ type pgEntry struct {
 }
 
 func (h *pgKS) Seek(start []byte) iterator {
-	it := &pgIter{store: h.store, ks: h.ks, ksName: h.ks.String(), nextKey: append([]byte(nil), start...)}
+	it := &pgIter{
+		store:   h.store,
+		ks:      h.ks,
+		ksName:  h.ks.String(),
+		nextKey: append([]byte(nil), start...),
+		batch:   pgBatchInitial,
+	}
 	it.fetch("seek")
 	return it
 }
@@ -381,6 +397,10 @@ func (it *pgIter) fetch(op string) {
 	if it.done {
 		return
 	}
+	if it.batch <= 0 {
+		it.batch = pgBatchInitial
+	}
+	limit := it.batch
 	var decodeDur time.Duration
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -388,14 +408,14 @@ func (it *pgIter) fetch(op string) {
 	if it.strict {
 		sql = pgNextBatchSQL
 	}
-	rows, err := it.store.conn().Query(ctx, sql, int16(it.ks), it.nextKey, pgBatchSize)
+	rows, err := it.store.conn().Query(ctx, sql, int16(it.ks), it.nextKey, limit)
 	if err != nil {
 		it.done = true
 		pgObserve(op, it.ksName, -1, 0)
 		return
 	}
 	defer rows.Close()
-	out := make([]pgEntry, 0, pgBatchSize)
+	out := make([]pgEntry, 0, limit)
 	var dbMs float64
 	for rows.Next() {
 		var k, v []byte
@@ -416,6 +436,14 @@ func (it *pgIter) fetch(op string) {
 	if len(out) > 0 {
 		it.nextKey = append(it.nextKey[:0], out[len(out)-1].key...)
 		it.strict = true
+		// 只有当前批次取满才说明后面可能还有数据，此时按 3 倍扩张预取窗口
+		// （32→96→288→512），比翻倍更少往返，又不会像直接取 512 那样浪费小查询。
+		if len(out) >= limit && it.batch < pgBatchSize {
+			it.batch *= 3
+			if it.batch > pgBatchSize {
+				it.batch = pgBatchSize
+			}
+		}
 	} else {
 		it.done = true
 	}

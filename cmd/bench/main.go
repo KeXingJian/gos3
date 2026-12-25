@@ -118,6 +118,49 @@ func (c *benchClient) search(bucket string, q url.Values) (int, string, error) {
 	return resp.StatusCode, resp.Header.Get("X-Gos3-Catalog-Scan"), nil
 }
 
+// detectKeyPrefix 从已有数据集的第一条记录反推 seed/put 阶段使用的 key 前缀。
+// query-only 进程默认生成新的随机前缀会导致 pointget 打空；这里在未显式指定
+// -key-prefix 时复用已有数据的前缀，保证点查命中真实对象。
+func (c *benchClient) detectKeyPrefix(bucket string) (string, bool) {
+	q := url.Values{"bucket": {bucket}, "limit": {"1"}}
+	resp, err := c.do(http.MethodGet, "/gos3/admin/catalog/search?"+q.Encode(), nil, nil)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		io.Copy(io.Discard, resp.Body)
+		return "", false
+	}
+	var body struct {
+		Docs []struct {
+			Key string `json:"key"`
+		} `json:"docs"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || len(body.Docs) == 0 {
+		return "", false
+	}
+	return keyPrefixFromKey(body.Docs[0].Key)
+}
+
+// keyPrefixFromKey 解析 "<8hex>-<prefix>-obj-<n>" / "<8hex>-<prefix>-put-<n>"。
+// 无前缀形式 "<8hex>-obj-<n>" 返回空串且 ok=true。
+func keyPrefixFromKey(key string) (string, bool) {
+	if len(key) < 9 || key[8] != '-' {
+		return "", false
+	}
+	rest := key[9:]
+	if strings.HasPrefix(rest, "obj-") || strings.HasPrefix(rest, "put-") {
+		return "", true
+	}
+	for _, marker := range []string{"-obj-", "-put-"} {
+		if i := strings.Index(rest, marker); i > 0 {
+			return rest[:i], true
+		}
+	}
+	return "", false
+}
+
 func (c *benchClient) sql(query string) (int, error) {
 	body := []byte(fmt.Sprintf(`{"query":%q}`, query))
 	resp, err := c.do(http.MethodPost, "/gos3/admin/catalog/sql", bytes.NewReader(body), map[string]string{"Content-Type": "application/json"})
@@ -486,16 +529,25 @@ func main() {
 	keyPrefixFlag := flag.String("key-prefix", "", "key namespace prefix for accumulating datasets across repeated runs (empty = unique per run)")
 	flag.Parse()
 
+	phases := parsePhases(*phase)
+	c := newBenchClient(*endpoint, *ak, *sk)
 	keyPrefix := *keyPrefixFlag
-	if keyPrefix == "" {
+	detected := false
+	if keyPrefix == "" && phases["query"] && !phases["seed"] && !phases["put"] && !phases["delete"] {
+		// query-only 复用已有数据集的前缀，避免新随机前缀让 pointget 全部打空。
+		if p, ok := c.detectKeyPrefix(*bucket); ok {
+			keyPrefix = p
+			detected = true
+			fmt.Printf("detected key-prefix=%q from existing dataset\n", keyPrefix)
+		}
+	}
+	if !detected && keyPrefix == "" {
 		// 未显式指定时每进程生成唯一命名空间，重复压测默认不会覆盖旧数据。
 		keyPrefix = fmt.Sprintf("run-%x", time.Now().UnixNano())
 	}
 	fmt.Printf("key-prefix=%s seed=%d\n", keyPrefix, *seed)
 
 	seedObjects = *count
-
-	c := newBenchClient(*endpoint, *ak, *sk)
 
 	globalTags := map[string]string{"engine": *engine}
 	if *round != "" {
@@ -509,7 +561,6 @@ func main() {
 	}
 
 	now := time.Now().UTC()
-	phases := parsePhases(*phase)
 	if phases["seed"] {
 		runSeed(c, *bucket, *count, *concurrency, *seed, keyPrefix, *modTimeRange, now)
 	}
