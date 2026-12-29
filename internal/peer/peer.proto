@@ -45,7 +45,14 @@ message GetIAMResponse {
   uint64 revision = 2;
 }
 
-// PeerService 是节点级控制面（成员/健康/IAM 复制），
+// CatalogRequest 携带一条事件（JSON 编码的 catalog.Event）。
+message CatalogRequest {
+  bytes event = 1;
+}
+
+message CatalogResponse {}
+
+// PeerService 是节点级控制面（成员/健康/IAM 复制/索引事件复制），
 // 与磁盘级数据面 DiskService 共用同一个 gRPC server/端口。
 service PeerService {
   rpc Info(InfoRequest) returns (InfoResponse);
@@ -54,4 +61,6 @@ service PeerService {
   rpc GetIAM(GetIAMRequest) returns (GetIAMResponse);
   // ApplyIAM 合并对端推送的 IAM 快照（按修订号决定覆盖还是合并）。
   rpc ApplyIAM(IAMRequest) returns (IAMResponse);
+  // ApplyCatalog 把一条索引事件同步写入本节点 Catalog 引擎（WAL fsync）。
+  rpc ApplyCatalog(CatalogRequest) returns (CatalogResponse);
 }

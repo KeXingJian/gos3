@@ -39,7 +39,7 @@ internal/catalog/
 | --- | --- | --- |
 | MemTable（写缓冲） | 内存有序索引（skip list），每键空间一个 | 最新数据先落内存 |
 | WAL（写前日志） | wal-<gen>-<seg>.wal | 保证重启不丢已 apply 的写入 |
-| SSTable（落盘有序段） | sst-<gen>-<ks>-<seq>.sst | 不可变有序文件，按键空间分开 |
+| SSTable（落盘有序段） | sst-<gen>-l<level>-<ks>-<seq>.sst | 不可变有序文件，按键空间分开 |
 | Compaction（合并） | size-tiered：同层文件数超阈值时合并到下一层 | 写放大摊薄 |
 | Block Index（块索引） | 每个 SSTable 一份，常驻内存 | 点查按块二分定位，只读命中块 |
 | Bloom Filter | 每个 SSTable 一份 | 负查询先问过滤器，跳过整个文件 |

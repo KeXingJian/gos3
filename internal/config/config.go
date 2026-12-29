@@ -43,6 +43,8 @@ type Config struct {
 	// "" / "lsm"（默认，LSM：跳表 memtable + 多层 SSTable + compaction + 布隆过滤器）
 	// 或 "btree"（B+ 树：页式磁盘树 + 页缓存 + checkpoint）。
 	CatalogEngine string
+	// CatalogPGDSN 是 PostgreSQL 后端连接串（-catalog-engine=pg 时必填）
+	CatalogPGDSN string
 	// CatalogMetaWhitelist 允许建二级索引的 user-meta key（小写、不含 x-amz-meta- 前缀）
 	CatalogMetaWhitelist []string
 	// CatalogTagWhitelist 允许建二级索引的 tag key
@@ -76,6 +78,7 @@ func Default() Config {
 		ReadHeaderTimeout: 10 * time.Second,
 		ShutdownTimeout:   10 * time.Second,
 		Catalog:           true,
+		CatalogPGDSN:      envOr("GOS3_CATALOG_PG_DSN", ""),
 		// 新建 bucket 默认开启版本控制：对象被覆盖后旧版本仍可回溯，
 		// 避免「误覆盖即丢数据」。需要旧行为时用 -versioning-default 显式关闭。
 		VersioningDefault: "Enabled",

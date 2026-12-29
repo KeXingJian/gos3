@@ -131,9 +131,17 @@ func Build(ctx context.Context, opts Options) (*Cluster, error) {
 
 	// 布局快照：远程盘每次请求都读它来带盘 UUID 校验，Bootstrap 之后才填上。
 	var layoutRef atomic.Pointer[format.Format]
-	var disks []disk.Disk
+	totalDisks := 0
+	for _, addr := range addrs {
+		if addr == opts.Advertise {
+			totalDisks += len(localDisks)
+		} else {
+			totalDisks += counts[addr]
+		}
+	}
+	disks := make([]disk.Disk, 0, totalDisks)
 	// diskSkips 与 disks 一一对应：远端盘在对端节点离线时跳过健康探测
-	var diskSkips []func() bool
+	diskSkips := make([]func() bool, 0, totalDisks)
 	slot := 0
 	for _, addr := range addrs {
 		n := counts[addr]
@@ -282,6 +290,14 @@ func (c *Cluster) Peers() *peer.Manager {
 func (c *Cluster) SetIAM(h peer.IAMHandler) {
 	if c.peerSrv != nil {
 		c.peerSrv.SetIAM(h)
+	}
+}
+
+// SetCatalog 把本地 Catalog 挂到节点控制面，使对端可以通过 ApplyCatalog
+// 同步推送索引事件。集群组建完成、Catalog 初始化之后调用。
+func (c *Cluster) SetCatalog(h peer.CatalogHandler) {
+	if c.peerSrv != nil {
+		c.peerSrv.SetCatalog(h)
 	}
 }
 

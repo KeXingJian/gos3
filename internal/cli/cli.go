@@ -17,6 +17,7 @@ import (
 
 	"github.com/kxj/gos3/internal/auth"
 	"github.com/kxj/gos3/internal/catalog"
+	"github.com/kxj/gos3/internal/catalogsync"
 	"github.com/kxj/gos3/internal/cluster"
 	"github.com/kxj/gos3/internal/config"
 	"github.com/kxj/gos3/internal/disk"
@@ -110,7 +111,8 @@ func runServer(args []string) int {
 	// 新建 bucket 的默认版本控制状态：默认 Enabled（默认开启版本控制）。
 	fs.StringVar(&cfg.VersioningDefault, "versioning-default", cfg.VersioningDefault, "default versioning status for new buckets: Enabled|Suspended|Disabled")
 	fs.StringVar(&cfg.CatalogDir, "catalog-dir", "", "catalog index directory (default <data-dir>/.catalog)")
-	fs.StringVar(&cfg.CatalogEngine, "catalog-engine", "lsm", "catalog storage engine: lsm (memtable+SSTable+compaction) or btree (paged B+ tree)")
+	fs.StringVar(&cfg.CatalogEngine, "catalog-engine", "lsm", "catalog storage engine: lsm (memtable+SSTable+compaction), pg/postgres (PostgreSQL B-tree), btree (built-in)")
+	fs.StringVar(&cfg.CatalogPGDSN, "catalog-pg-dsn", cfg.CatalogPGDSN, "PostgreSQL DSN for -catalog-engine=pg (supports unix socket host=/var/run/postgresql)")
 	fs.StringVar(&cfg.MetricsInfluxURL, "metrics-influx-url", "", "InfluxDB URL for metrics export (empty = disabled)")
 	// org/bucket/token 原本只走环境变量；但从 WSL 启动 Windows 二进制时环境变量
 	// 不会自动透传（需要 WSLENV），导致对照实验的指标静默写进默认 bucket。
@@ -210,6 +212,7 @@ func runServer(args []string) int {
 			SnapDocs:          cfg.CatalogSnapDocs,
 			ReconcileInterval: cfg.CatalogReconcile,
 			Engine:            cfg.CatalogEngine,
+			PGDSN:             cfg.CatalogPGDSN,
 			NoBloom:           cfg.CatalogNoBloom,
 		}, logger)
 		if err != nil {
@@ -220,6 +223,13 @@ func runServer(args []string) int {
 		defer indexed.Close()
 		st = indexed
 		logger.Info("[gos3: catalog-ready]", "dir", catDir, "docs", indexed.Engine().Status().Docs)
+	}
+	// 分布式模式：把本地 Catalog 挂到节点控制面，并把索引写路径接入跨节点复制。
+	// 写对象后同步推送事件到所有 peer，复制失败按事务失败返回给调用方。
+	if indexed != nil && stack.cl != nil {
+		stack.cl.SetCatalog(indexed)
+		indexed.SetReplicator(catalogsync.New(stack.cl.Peers(), logger))
+		logger.Info("[gos3: catalog-sync-ready]", "peers", len(stack.cl.Peers().States()))
 	}
 
 	// 初始化 IAM 凭据存储，注入 root 用户凭据
@@ -539,8 +549,9 @@ func splitPeers(s string) []string {
 	if s == "" {
 		return nil
 	}
-	var out []string
-	for _, p := range strings.Split(s, ",") {
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
 		// 去除首尾空白，忽略空项
 		if p = strings.TrimSpace(p); p != "" {
 			out = append(out, p)

@@ -18,3 +18,7 @@ docs
 bench-results-local
 bench-results
 bin
+.bench-btree-data
+.bench-lsm-data
+.influxdb-bench-data
+.bench-pg-data

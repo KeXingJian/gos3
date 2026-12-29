@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 )
@@ -63,15 +64,22 @@ type ChangeRecord struct {
 
 // ChangeLog 是对象元数据的变更日志（append-only）。
 type ChangeLog struct {
-	dir        string
-	mu         sync.Mutex
-	f          *os.File
-	w          *bufio.Writer
-	seq        uint64
-	seg        int
-	maxRecords int
-	records    int
-	log        slogLogger
+	dir         string
+	mu          sync.Mutex
+	f           *os.File
+	w           *bufio.Writer
+	seq         uint64
+	seg         int
+	maxRecords  int
+	maxSegments int
+	records     int
+	// segLast 记录已封口段的最大 seq，用于按游标回收与段数上限裁剪。
+	segLast map[int]uint64
+	// retainSeq/retainSet：消费者已确认消费到的 seq；设置后自动裁剪只删除
+	// 完全被消费（lastSeq <= retainSeq）的段，避免删掉尚未对账的变更造成游标断裂。
+	retainSeq uint64
+	retainSet bool
+	log       slogLogger
 }
 
 // slogLogger 是本包内的最小日志接口（避免为 changelog 单独引入依赖）。
@@ -84,11 +92,24 @@ type slogLogger interface {
 type ChangeLogConfig struct {
 	// Dir 是变更日志目录（默认 <数据目录>/.changelog）。
 	Dir string
-	// MaxRecords 是单个段保留的最大记录数，超过后滚动到新段（默认 100000）。
+	// MaxRecords 是单个段保留的最大记录数，超过后滚动到新段（默认 10000）。
 	MaxRecords int
+	// MaxSegments 是保留的最近段数上限，超过后裁剪最旧的段（默认 4）。
+	// 0 或负数使用默认值。
+	MaxSegments int
 	// Logger 可选日志。
 	Logger slogLogger
 }
+
+// defaultChangeLogMaxRecords 是单段记录数默认上限（每条摘要约 150-220 字节，
+// 10000 条约 2MB），避免单段随写入持续膨胀。
+const defaultChangeLogMaxRecords = 10000
+
+// defaultChangeLogMaxSegments 是保留段数的默认上限（约 8MB 封顶）。
+const defaultChangeLogMaxSegments = 4
+
+// changeLogSeqFile 保存已分配的最大 seq，用于段被全部回收后仍能续号。
+const changeLogSeqFile = "chg.seq"
 
 // NewChangeLog 打开或创建变更日志。
 func NewChangeLog(cfg ChangeLogConfig) (*ChangeLog, error) {
@@ -96,19 +117,31 @@ func NewChangeLog(cfg ChangeLogConfig) (*ChangeLog, error) {
 		return nil, errors.New("changelog: dir required")
 	}
 	if cfg.MaxRecords <= 0 {
-		cfg.MaxRecords = 100000
+		cfg.MaxRecords = defaultChangeLogMaxRecords
+	}
+	if cfg.MaxSegments <= 0 {
+		cfg.MaxSegments = defaultChangeLogMaxSegments
 	}
 	if err := os.MkdirAll(cfg.Dir, 0o755); err != nil {
 		return nil, err
 	}
-	cl := &ChangeLog{dir: cfg.Dir, maxRecords: cfg.MaxRecords, log: cfg.Logger}
+	cl := &ChangeLog{
+		dir:         cfg.Dir,
+		maxRecords:  cfg.MaxRecords,
+		maxSegments: cfg.MaxSegments,
+		log:         cfg.Logger,
+		segLast:     map[int]uint64{},
+	}
 
 	// 扫描已有段，恢复 seq 游标与当前段号。
-	segs, lastSeq, lastRecords, err := cl.scanSegments()
+	segs, lastSeq, lastRecords, segLast, err := cl.scanSegments()
 	if err != nil {
 		return nil, err
 	}
 	cl.seq = lastSeq
+	if segLast != nil {
+		cl.segLast = segLast
+	}
 	if len(segs) > 0 {
 		cl.seg = segs[len(segs)-1]
 		cl.records = lastRecords
@@ -116,6 +149,8 @@ func NewChangeLog(cfg ChangeLogConfig) (*ChangeLog, error) {
 	if err := cl.openSegment(); err != nil {
 		return nil, err
 	}
+	// 不在打开时裁剪：消费者尚未声明推进到的游标，裁剪可能删掉未消费段。
+	// 裁剪在 Append 轮转或 TruncateBefore 时执行。
 	return cl, nil
 }
 
@@ -123,13 +158,13 @@ func (c *ChangeLog) segFileName(num int) string {
 	return filepath.Join(c.dir, fmt.Sprintf("chg-%06d.log", num))
 }
 
-// scanSegments 扫描已有段目录，返回段号列表、最后一条 seq、最后段的记录数。
-func (c *ChangeLog) scanSegments() ([]int, uint64, int, error) {
+// listSegments 返回目录中的段号（升序）。
+func (c *ChangeLog) listSegments() ([]int, error) {
 	entries, err := os.ReadDir(c.dir)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, err
 	}
-	var nums []int
+	nums := make([]int, 0, len(entries))
 	for _, e := range entries {
 		name := e.Name()
 		if len(name) != len("chg-000000.log") || name[:4] != "chg-" || name[len(name)-4:] != ".log" {
@@ -141,36 +176,63 @@ func (c *ChangeLog) scanSegments() ([]int, uint64, int, error) {
 		}
 		nums = append(nums, n)
 	}
-	if len(nums) == 0 {
-		return nil, 0, 0, nil
-	}
-	// 取最后一段，统计记录数与最大 seq。
-	last := nums[len(nums)-1]
-	f, err := os.Open(c.segFileName(last))
+	sort.Ints(nums)
+	return nums, nil
+}
+
+// scanSegments 扫描已有段目录，返回段号列表、最大 seq、最后段的记录数与各段最大 seq。
+func (c *ChangeLog) scanSegments() ([]int, uint64, int, map[int]uint64, error) {
+	nums, err := c.listSegments()
 	if err != nil {
-		return nums, 0, 0, nil
+		return nil, 0, 0, nil, err
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	var count int
-	var maxSeq uint64
-	for sc.Scan() {
-		line := sc.Bytes()
-		if len(line) == 0 {
+	if len(nums) == 0 {
+		return nil, 0, 0, nil, nil
+	}
+	segLast := make(map[int]uint64, len(nums))
+	var lastSeq uint64
+	// 段被全部回收后（只剩空活动段）仍需从元数据恢复最大 seq。
+	if b, err := os.ReadFile(filepath.Join(c.dir, changeLogSeqFile)); err == nil {
+		var saved uint64
+		if _, err := fmt.Sscanf(string(b), "%d", &saved); err == nil {
+			lastSeq = saved
+		}
+	}
+	var lastRecords int
+	for si, n := range nums {
+		f, err := os.Open(c.segFileName(n))
+		if err != nil {
 			continue
 		}
-		var rec ChangeRecord
-		if err := json.Unmarshal(line, &rec); err != nil {
-			// 尾部残缺（崩溃）时停止：后面的记录不可信。
-			break
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		var count int
+		var segMax uint64
+		for sc.Scan() {
+			line := sc.Bytes()
+			if len(line) == 0 {
+				continue
+			}
+			var rec ChangeRecord
+			if err := json.Unmarshal(line, &rec); err != nil {
+				// 尾部残缺（崩溃）时停止：后面的记录不可信。
+				break
+			}
+			count++
+			if rec.Seq > segMax {
+				segMax = rec.Seq
+			}
 		}
-		count++
-		if rec.Seq > maxSeq {
-			maxSeq = rec.Seq
+		f.Close()
+		segLast[n] = segMax
+		if segMax > lastSeq {
+			lastSeq = segMax
+		}
+		if si == len(nums)-1 {
+			lastRecords = count
 		}
 	}
-	return nums, maxSeq, count, nil
+	return nums, lastSeq, lastRecords, segLast, nil
 }
 
 // openSegment 打开当前段（追加模式）。调用方必须持有 c.mu。
@@ -185,12 +247,17 @@ func (c *ChangeLog) openSegment() error {
 	return nil
 }
 
-// Append 追加一条变更记录。
+// Append 追加一条变更记录。当前段写满 maxRecords 后滚动到新段并裁剪最旧段。
 func (c *ChangeLog) Append(rec ChangeRecord) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.f == nil {
 		return errors.New("changelog: closed")
+	}
+	if c.records >= c.maxRecords {
+		if err := c.rotateLocked(); err != nil {
+			return err
+		}
 	}
 	c.seq++
 	rec.Seq = c.seq
@@ -203,6 +270,120 @@ func (c *ChangeLog) Append(rec ChangeRecord) error {
 		return err
 	}
 	c.records++
+	return nil
+}
+
+// rotateLocked 封口当前段并切到新段。调用方必须持有 c.mu。
+func (c *ChangeLog) rotateLocked() error {
+	if err := c.w.Flush(); err != nil {
+		return err
+	}
+	if err := c.f.Sync(); err != nil {
+		return err
+	}
+	newSeg := c.seg + 1
+	f, err := os.OpenFile(c.segFileName(newSeg), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	c.segLast[c.seg] = c.seq
+	_ = c.writeSeqMetaLocked()
+	_ = c.f.Close()
+	c.seg = newSeg
+	c.f = f
+	c.w = bufio.NewWriter(f)
+	c.records = 0
+	c.pruneLocked()
+	return nil
+}
+
+// writeSeqMetaLocked 原子落盘当前最大 seq（元数据文件不属于日志段）。
+func (c *ChangeLog) writeSeqMetaLocked() error {
+	path := filepath.Join(c.dir, changeLogSeqFile)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(fmt.Sprintf("%d\n", c.seq)), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// RetainFrom 声明消费者已处理到 seq：此后的自动段数裁剪不得删除
+// lastSeq > seq 的段（那些记录尚未被消费者读取）。
+func (c *ChangeLog) RetainFrom(seq uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.retainSet = true
+	if seq > c.retainSeq {
+		c.retainSeq = seq
+	}
+}
+
+// pruneLocked 只保留最近 maxSegments 个段，删除最旧的已封口段。
+//
+// 若消费者声明过消费游标（RetainFrom），只删除 lastSeq <= retainSeq
+// 的已消费段：未消费的段即使超过段数上限也保留，否则消费者下次读日志
+// 会看到 seq 断裂（游标 gap），被迫退回昂贵的全量扫描。
+func (c *ChangeLog) pruneLocked() {
+	if c.maxSegments <= 0 {
+		return
+	}
+	nums, err := c.listSegments()
+	if err != nil {
+		return
+	}
+	for len(nums) > c.maxSegments {
+		n := nums[0]
+		if n == c.seg {
+			// 永不删除当前还在写的段。
+			break
+		}
+		if c.retainSet {
+			last, ok := c.segLast[n]
+			if !ok {
+				last = 0
+			}
+			if last > c.retainSeq {
+				// 最旧段仍有未消费记录，后面的段更不可能已消费，停止裁剪。
+				break
+			}
+		}
+		nums = nums[1:]
+		_ = os.Remove(c.segFileName(n))
+		delete(c.segLast, n)
+	}
+}
+
+// TruncateBefore 回收 max seq <= seq 的已封口段。
+//
+// Catalog 对账推进游标后调用：已经消费过的变更不再需要保留。
+// 当前段若已全部被消费则先滚动到新段，再回收旧段，
+// 从而空闲期也能把日志压到接近空文件。
+func (c *ChangeLog) TruncateBefore(seq uint64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.f == nil || seq == 0 {
+		return nil
+	}
+	if c.records > 0 && c.seq <= seq {
+		if err := c.rotateLocked(); err != nil {
+			return err
+		}
+	}
+	nums, err := c.listSegments()
+	if err != nil {
+		return err
+	}
+	for _, n := range nums {
+		if n == c.seg {
+			continue
+		}
+		last, ok := c.segLast[n]
+		if !ok || last > seq {
+			continue
+		}
+		_ = os.Remove(c.segFileName(n))
+		delete(c.segLast, n)
+	}
 	return nil
 }
 
@@ -245,33 +426,20 @@ func (c *ChangeLog) Close() error {
 
 // ReadSince 读取 seq > since 的全部变更记录，按 seq 升序。
 func (c *ChangeLog) ReadSince(since uint64) ([]ChangeRecord, error) {
-	// 先把缓冲刷到文件：否则刚写入、还没落盘的记录读不到。
+	// 持锁读取，保证与滚动/裁剪互斥，且先刷缓冲拿到刚写入的记录。
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.w != nil {
 		if err := c.w.Flush(); err != nil {
-			c.mu.Unlock()
 			return nil, err
 		}
 	}
-	c.mu.Unlock()
 
-	entries, err := os.ReadDir(c.dir)
+	nums, err := c.listSegments()
 	if err != nil {
 		return nil, err
 	}
-	var nums []int
-	for _, e := range entries {
-		name := e.Name()
-		if len(name) != len("chg-000000.log") || name[:4] != "chg-" || name[len(name)-4:] != ".log" {
-			continue
-		}
-		var n int
-		if _, err := fmt.Sscanf(name[4:len(name)-4], "%d", &n); err != nil {
-			continue
-		}
-		nums = append(nums, n)
-	}
-	var out []ChangeRecord
+	out := make([]ChangeRecord, 0, len(nums)*16)
 	for _, n := range nums {
 		f, err := os.Open(c.segFileName(n))
 		if err != nil {

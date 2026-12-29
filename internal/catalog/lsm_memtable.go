@@ -16,7 +16,8 @@ type skipNode struct {
 	next []*skipNode
 }
 
-// omap 是基于 skip list 的有序 map（[]byte -> *Doc）。
+// omap 是 LSM 后端的 memtable/墓碑表实现：基于 skip list 的有序 map（[]byte -> *Doc）。
+// 它不是独立的 kvStore 后端——lsmStore 的 mems/tombs 以及单测辅助后端直接复用该跳表。
 //
 // 注意：omap 自身不做并发安全，写路径由分片/单锁保证串行，读路径通过
 // atomic.Pointer 换代后无锁读。不要在多个 goroutine 里无锁并发读写同一个实例。

@@ -78,7 +78,7 @@ func (ix *memoryIndex) apply(ev Event) {
 	switch ev.Op {
 	case OpPut:
 		if d.IsLatest {
-			ix.clearLatest(d.Bucket, d.Key, d.VersionID)
+			ix.clearLatest(d.Bucket, d.Key, d.VersionID, ev.OldVersions)
 		}
 		// 先查旧值再写：磁盘型后端（LSM 的 SSTable / B+ 树的页）在读回时会
 		// **解码出新的 Doc 对象**，Upsert 拿不到旧值；必须显式 Get 才能
@@ -157,12 +157,32 @@ func (ix *memoryIndex) promoteLatest(bucket, key string) {
 }
 
 // clearLatest 把该 key 下除 exceptVersionID 外所有版本的 IsLatest 清掉。
-// IsLatest 不参与任何二级索引键，因此只需重写主键条目。
+//
+// oldVersions 来自 sidecar 的版本列表：非 nil 时对每个旧版本走主键精确 Get
+// （LSM 可借布隆过滤器跳过不含该键的 SSTable），没有旧版本时直接跳过；
+// 只有 nil（WAL 重放等未知情形）才回退到按前缀 Seek 扫描。
+// IsLatest 不参与任何二级索引键，但二级索引里存的是 Doc 指针，仍须通过
+// setLatest 同步刷新二级索引条目。
+//
 // 注意：**必须先收集再改写**。setLatest 会 Upsert（可能触发 B+ 树的页分裂），
 // 而分裂会让正在使用的迭代器失效 —— 边迭代边改会漏条目。
-func (ix *memoryIndex) clearLatest(bucket, key, exceptVersionID string) {
+func (ix *memoryIndex) clearLatest(bucket, key, exceptVersionID string, oldVersions []string) {
+	if oldVersions != nil {
+		for _, versionID := range oldVersions {
+			if versionID == exceptVersionID {
+				continue
+			}
+			d, ok := ix.primary.Get(primaryKey(bucket, key, versionID))
+			if !ok || d == nil || !d.IsLatest {
+				continue
+			}
+			ix.setLatest(d, false)
+		}
+		return
+	}
+
 	prefix := encodeKeys(bucket, key)
-	var victims []*Doc
+	victims := make([]*Doc, 0, 4)
 	it := ix.primary.Seek(prefix)
 	for it.Valid() && bytes.HasPrefix(it.Key(), prefix) {
 		d := it.Doc()

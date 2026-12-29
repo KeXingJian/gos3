@@ -121,6 +121,11 @@ func (h *Handler) adminListObjects(w http.ResponseWriter, r *http.Request, bucke
 		// 版本游标：与 marker 配合，从同一 key 内的下一个版本继续。
 		VersionIDMarker: q.Get("versionIdMarker"),
 	}
+	if s := q.Get("offset"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			opts.Offset = n
+		}
+	}
 	// ?versions=true 时列出对象的所有版本（含删除标记），供 UI 展示版本历史。
 	if allVersions, err := strconv.ParseBool(q.Get("versions")); err == nil && allVersions {
 		h.adminListVersions(w, r, bucket, opts)
@@ -151,7 +156,7 @@ func (h *Handler) adminListObjects(w http.ResponseWriter, r *http.Request, bucke
 		Prefixes    []string     `json:"prefixes"`
 		IsTruncated bool         `json:"isTruncated"`
 		NextMarker  string       `json:"nextMarker,omitempty"`
-	}{Objects: []objectView{}, Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextMarker}
+	}{Objects: make([]objectView, 0, len(res.Objects)), Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextMarker}
 	for _, o := range res.Objects {
 		out.Objects = append(out.Objects, objectView{
 			Key: o.Name, Size: o.Size, ETag: o.ETag, Tags: o.Tags,
@@ -189,6 +194,7 @@ func (h *Handler) adminGetObject(w http.ResponseWriter, r *http.Request, bucket,
 }
 
 // adminPutObject 上传对象；带 ?tagging 时覆盖对象标签。
+// 可选 ?modTime=RFC3339：指定对象修改时间（压测生成可控的更新时间，普通写入不传）。
 func (h *Handler) adminPutObject(w http.ResponseWriter, r *http.Request, bucket, object string) {
 	if object == "" {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -198,8 +204,17 @@ func (h *Handler) adminPutObject(w http.ResponseWriter, r *http.Request, bucket,
 		h.adminObjectTagging(w, r, bucket, object)
 		return
 	}
+	ctx := r.Context()
+	if v := r.URL.Query().Get("modTime"); v != "" {
+		t, err := time.Parse(time.RFC3339Nano, v)
+		if err != nil {
+			writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "invalid modTime (expect RFC3339)"})
+			return
+		}
+		ctx = store.WithModTime(ctx, t)
+	}
 	start := time.Now()
-	info, err := h.Store.PutObject(r.Context(), bucket, object, r.Body, r.ContentLength, objectContentType(r), userMetadata(r))
+	info, err := h.Store.PutObject(ctx, bucket, object, r.Body, r.ContentLength, objectContentType(r), userMetadata(r))
 	tags := map[string]string{"op": "put_object"}
 	metrics.Observe("gos3_http", tags, time.Since(start))
 	if err != nil {
@@ -400,7 +415,7 @@ func (h *Handler) adminListVersions(w http.ResponseWriter, r *http.Request, buck
 		IsTruncated         bool          `json:"isTruncated"`
 		NextMarker          string        `json:"nextMarker,omitempty"`
 		NextVersionIDMarker string        `json:"nextVersionIdMarker,omitempty"`
-	}{Objects: []versionView{}, Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextKeyMarker, NextVersionIDMarker: res.NextVersionIDMarker}
+	}{Objects: make([]versionView, 0, len(res.Versions)), Prefixes: res.CommonPrefixes, IsTruncated: res.IsTruncated, NextMarker: res.NextKeyMarker, NextVersionIDMarker: res.NextVersionIDMarker}
 	for _, v := range res.Versions {
 		out.Objects = append(out.Objects, versionView{
 			Key: v.Name, Size: v.Size, ETag: v.ETag, Tags: v.Tags,

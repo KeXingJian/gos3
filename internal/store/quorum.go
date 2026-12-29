@@ -181,9 +181,9 @@ type fsMetaResult struct {
 //   - 否则返回 ErrReadQuorum，绝不返回单盘上的可疑值。
 func (e *Erasure) readMetaQuorum(ctx context.Context, bucket, object string) (fsMeta, error) {
 	results := e.readMetas(ctx, bucket, object)
-	var metas []fsMeta
+	metas := make([]fsMeta, 0, len(results))
 	absent := 0
-	var errs []error
+	errs := make([]error, 0, len(results))
 	for _, r := range results {
 		switch {
 		case r.err == nil:

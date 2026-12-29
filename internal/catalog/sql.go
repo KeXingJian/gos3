@@ -67,7 +67,7 @@ func ParseSQL(input string) (SQLQuery, error) {
 	}
 	base := Filter{}
 	inField := ""
-	var inValues []string
+	inValues := make([]string, 0, 4)
 	var requiredTags, requiredMeta map[string]string
 	if p.keyword("WHERE") {
 		for {
@@ -390,7 +390,7 @@ func (p *sqlParser) operator() (string, bool) {
 	return "", false
 }
 func lexSQL(s string) ([]sqlToken, error) {
-	var out []sqlToken
+	out := make([]sqlToken, 0, len(s)/4+1)
 	for i := 0; i < len(s); {
 		c := s[i]
 		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {

@@ -1,8 +1,17 @@
 // gos3 LSM vs B+ 树对照实验 —— InfluxDB 视图（Flux 查询集）
 //
-// 用法：打开 InfluxDB 控制台 http://127.0.0.1:8086（admin / admin123456），
-// 进入 Data Explorer（或新建 Dashboard → Add Cell → 选 Flux / Script Editor），
-// 把下面每一段查询粘进去即可看到对应图表。
+// 用法：
+//   - 自动：scripts/influx/apply-dashboard.sh（compose 的 influx-init 服务 / run-bench*.sh 会调用）
+//     幂等导入 dashboard.json；打开 http://127.0.0.1:8086（admin / admin123456）
+//     → Dashboards → `gos3 LSM vs B+ Tree` 即可看全部 11 张图。
+//   - 手动：在 Data Explorer 里**一次只粘一段**（下面每个 union(...) 到 yield 是一段，
+//     整份文件含多个 yield，不能直接作为一个 cell 的查询）；并确认右上角时间范围覆盖实验时间
+//     （例如实验刚跑完选 Last 1 hour；只跑 seed 阶段时 op=put/query 的图为空属正常）。
+//   - Flux 中 count/aggregateWindow(sum) 结果是 uint，与浮点数运算前需 float(v: r.count)。
+//
+// 说明：手写 B+ 树已替换为外部 PostgreSQL（服务端 engine tag 为 pg），
+// 为兼容已有看板/统计脚本，仍写入 metrics_btree bucket；比较主口径看视图 12
+//（catalog_backend 服务端执行时间，已排除 client/socket 传输等待）。
 //
 // 实验数据分两个 bucket：metrics_lsm / metrics_btree（由
 // scripts/influx/init-buckets.sh 创建）。视图用 union 合并两桶，
@@ -37,7 +46,7 @@ union(tables: [
   |> filter(fn: (r) => r._measurement == "bench_client")
   |> filter(fn: (r) => r._field == "count" and r.op == "put")
   |> aggregateWindow(every: 5s, fn: sum, createEmpty: false)
-  |> map(fn: (r) => ({r with _value: r._value / 5.0}))
+  |> map(fn: (r) => ({r with _value: float(v: r._value) / 5.0}))
   |> group(columns: ["engine"])
   |> yield(name: "put_ops_per_sec")
 
@@ -52,7 +61,7 @@ union(tables: [
   |> filter(fn: (r) => r._measurement == "bench_client" and r.op == "put")
   |> filter(fn: (r) => r._field == "count" or r._field == "dur_sum_ms")
   |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
-  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / r.count}))
+  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / float(v: r.count)}))
   |> group(columns: ["engine"])
   |> yield(name: "put_mean_latency")
 
@@ -80,7 +89,7 @@ union(tables: [
   |> filter(fn: (r) => r._measurement == "bench_client" and r.op == "query")
   |> filter(fn: (r) => r._field == "count" or r._field == "dur_sum_ms")
   |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
-  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / r.count}))
+  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / float(v: r.count)}))
   |> group(columns: ["engine", "qtype"])
   |> yield(name: "query_mean_latency_by_qtype")
 
@@ -95,93 +104,22 @@ union(tables: [
   |> filter(fn: (r) => r._measurement == "gos3_catalog" and r.op == "apply")
   |> filter(fn: (r) => r._field == "count" or r._field == "dur_sum_ms")
   |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
-  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / r.count}))
+  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / float(v: r.count)}))
   |> group(columns: ["engine"])
   |> yield(name: "index_apply_mean_ms")
 
 // ─────────────────────────────────────────────────────────────
-// 视图 6 · 索引扫描延迟，按 scan_mode 拆分（index / bucket / full）
-//   改造后 index 分支走「Seek + 顺序前进 + 扫够即停」的 ordered 快路径。
+// 视图 12 · 后端服务端执行时间（主对比口径，排除 gos3↔PG 网络/socket 等待）
+//   PG：每条 SQL 内 clock_timestamp() 返回服务端执行耗时；
+//   LSM：计时包装在 kvStore 后端方法上。两边都不含客户端传输时间。
 // ─────────────────────────────────────────────────────────────
 union(tables: [
   from(bucket: "metrics_lsm") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
   from(bucket: "metrics_btree") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
 ])
-  |> filter(fn: (r) => r._measurement == "gos3_catalog" and r.op == "search_scan")
+  |> filter(fn: (r) => r._measurement == "catalog_backend")
   |> filter(fn: (r) => r._field == "count" or r._field == "dur_sum_ms")
-  |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
-  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / r.count}))
-  |> group(columns: ["engine", "scan_mode"])
-  |> yield(name: "search_scan_mean_ms")
-
-// ─────────────────────────────────────────────────────────────
-// 视图 7 · 扫描放大量（scanned / returned）
-//   用来证明 index 快路径确实早停：改造前这个比值会接近「命中总数 / limit」。
-// ─────────────────────────────────────────────────────────────
-union(tables: [
-  from(bucket: "metrics_lsm") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
-  from(bucket: "metrics_btree") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
-])
-  |> filter(fn: (r) => r._measurement == "gos3_catalog" and r.op == "search")
-  |> filter(fn: (r) => r._field == "scanned" or r._field == "returned")
-  |> aggregateWindow(every: 10s, fn: sum, createEmpty: false)
-  |> pivot(rowKey: ["_time", "engine", "scan_mode"], columnKey: ["_field"], valueColumn: "_value")
-  |> map(fn: (r) => ({r with _field: "scan_amp", _value: float(v: r.scanned) / float(v: r.returned)}))
-  |> group(columns: ["engine", "scan_mode"])
-  |> yield(name: "scan_amplification")
-
-// ─────────────────────────────────────────────────────────────
-// 视图 8 · 写放大与空间占用（两引擎共用持久化代码，差异只来自内存结构）
-//   snapshots 应 > 0，说明快照轮转路径真的跑到（-catalog-snap-docs 调小后）。
-// ─────────────────────────────────────────────────────────────
-union(tables: [
-  from(bucket: "metrics_lsm") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
-  from(bucket: "metrics_btree") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
-])
-  |> filter(fn: (r) => r._measurement == "gos3_catalog")
-  |> filter(fn: (r) => r._field == "disk_bytes" or r._field == "snap_bytes" or r._field == "heap_bytes")
-  |> group(columns: ["engine", "_field"])
-  |> yield(name: "space_usage")
-
-// ─────────────────────────────────────────────────────────────
-// 视图 9 · 索引滞后 / 背压（write-behind 队列长度与丢事件数）
-//   dropped > 0 或 queue_len 贴顶 = 索引跟不上写，该轮数据要单独标注。
-// ─────────────────────────────────────────────────────────────
-union(tables: [
-  from(bucket: "metrics_lsm") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
-  from(bucket: "metrics_btree") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
-])
-  |> filter(fn: (r) => r._measurement == "gos3_catalog")
-  |> filter(fn: (r) => r._field == "queue_len" or r._field == "dropped" or r._field == "pending_wal")
-  |> group(columns: ["engine", "_field"])
-  |> yield(name: "catalog_lag")
-
-// ─────────────────────────────────────────────────────────────
-// 视图 10 · 索引规模增长（docs 曲线）
-// ─────────────────────────────────────────────────────────────
-union(tables: [
-  from(bucket: "metrics_lsm") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
-  from(bucket: "metrics_btree") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
-])
-  |> filter(fn: (r) => r._measurement == "gos3_catalog" and r._field == "docs")
-  |> group(columns: ["engine"])
-  |> yield(name: "docs")
-
-// ─────────────────────────────────────────────────────────────
-// 视图 11 · 每轮汇总（跨轮中位数 + IQR）——正式结论应引用这张
-//   先用 median 聚合到「每引擎每指标」再 reduce，避免把 5s 窗口当成独立样本
-//   （否则会把 1000 个时间点当 1000 次重复实验，p 值虚高）。
-// ─────────────────────────────────────────────────────────────
-union(tables: [
-  from(bucket: "metrics_lsm") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
-  from(bucket: "metrics_btree") |> range(start: v.timeRangeStart, stop: v.timeRangeStop),
-])
-  |> filter(fn: (r) => r._measurement == "bench_client" and (r.op == "put" or r.op == "query"))
-  |> filter(fn: (r) => r._field == "count" or r._field == "dur_sum_ms")
-  |> pivot(rowKey: ["_time", "round"], columnKey: ["_field"], valueColumn: "_value")
-  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / r.count}))
-  |> group(columns: ["engine", "op", "round"])
-  |> mean()
-  |> group(columns: ["engine", "op"])
-  |> median()
-  |> yield(name: "per_round_median")
+  |> pivot(rowKey: ["_time", "engine", "op", "ks"], columnKey: ["_field"], valueColumn: "_value")
+  |> map(fn: (r) => ({r with _field: "mean_ms", _value: r.dur_sum_ms / float(v: r.count)}))
+  |> group(columns: ["engine", "op", "ks"])
+  |> yield(name: "backend_server_mean_ms")

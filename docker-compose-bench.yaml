@@ -35,8 +35,9 @@ services:
       GOMEMLIMIT: 256MiB
       GOGC: 50
     volumes:
-      - influxdb-bench-data:/var/lib/influxdb2
+      - D:/.warehouse/db/.influxdb-bench-data:/var/lib/influxdb2
       - ./scripts/influx/init-buckets.sh:/docker-entrypoint-initdb.d/init-buckets.sh:ro
+      - ./scripts/influx:/scripts/influx:ro
     deploy:
       resources:
         limits:
@@ -47,6 +48,64 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
+
+  # 一次性任务：InfluxDB 就绪后自动导入/更新视图 Dashboard，无需手工粘贴 Flux。
+  influx-init:
+    image: influxdb:2.7
+    depends_on:
+      influxdb:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/scripts/influx/apply-dashboard.sh"]
+    command: ["/scripts/influx/dashboard.json"]
+    environment:
+      INFLUX_URL: http://influxdb:8086
+      INFLUX_ORG: "${DOCKER_INFLUXDB_INIT_ORG:-spring-watch}"
+      INFLUX_TOKEN: "${DOCKER_INFLUXDB_INIT_ADMIN_TOKEN:-sw-token-2024}"
+    volumes:
+      - ./scripts/influx:/scripts/influx:ro
+    restart: "no"
+
+  # PostgreSQL：作为真实 B+ 树存储引擎对照（替代手写 B+ 树）。
+  # gos3-btree 通过共享 /var/run/postgresql 的 Unix socket 连接，避免 TCP 网络往返进入统计。
+  postgres:
+    image: postgres:16-alpine
+    container_name: gos3-bench-postgres
+    profiles: ["btree"]
+    environment:
+      POSTGRES_USER: gos3
+      POSTGRES_PASSWORD: gos3
+      POSTGRES_DB: gos3
+      PGDATA: /var/lib/postgresql/data/pgdata
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - effective_cache_size=1GB
+      - -c
+      - synchronous_commit=on
+      - -c
+      - fsync=on
+      - -c
+      - full_page_writes=on
+      - -c
+      - unix_socket_directories=/var/run/postgresql
+    volumes:
+      - D:/.warehouse/db/.bench-pg-data:/var/lib/postgresql/data
+      - pg-socket:/var/run/postgresql
+    deploy:
+      resources:
+        limits:
+          # Align with gos3-btree server (4 CPU / 2G) so PG is not CPU-throttled.
+          cpus: "${PG_CPUS:-4.0}"
+          memory: 2G
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gos3 -d gos3 && psql -U gos3 -d gos3 -tAc 'SELECT 1' >/dev/null 2>&1"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
 
   gos3-lsm:
     build:
@@ -59,6 +118,10 @@ services:
       - -catalog
       - -catalog-engine
       - lsm
+      - -catalog-meta-whitelist
+      - "${CATALOG_META_WHITELIST:-owner,project}"
+      - -catalog-tag-whitelist
+      - "${CATALOG_TAG_WHITELIST:-env}"
       - -catalog-snap-docs
       - "${BENCH_SNAP_DOCS:-20000}"
       - -address
@@ -68,6 +131,8 @@ services:
       - -metrics-round
       - "${BENCH_ROUND:-r1}"
       - /data
+    ports:
+      - "19000:9000"
     environment:
       GOS3_ROOT_USER: minioadmin
       GOS3_ROOT_PASSWORD: minioadmin
@@ -79,7 +144,7 @@ services:
       influxdb:
         condition: service_healthy
     volumes:
-      - bench-lsm-data:/data
+      - D:/.warehouse/db/.bench-lsm-data:/data
     deploy:
       resources:
         limits:
@@ -102,7 +167,13 @@ services:
       - server
       - -catalog
       - -catalog-engine
-      - btree
+      - pg
+      - -catalog-meta-whitelist
+      - "${CATALOG_META_WHITELIST:-owner,project}"
+      - -catalog-tag-whitelist
+      - "${CATALOG_TAG_WHITELIST:-env}"
+      - -catalog-pg-dsn
+      - "host=/var/run/postgresql user=gos3 password=gos3 dbname=gos3 sslmode=disable"
       - -catalog-snap-docs
       - "${BENCH_SNAP_DOCS:-20000}"
       - -address
@@ -112,6 +183,8 @@ services:
       - -metrics-round
       - "${BENCH_ROUND:-r1}"
       - /data
+    ports:
+      - "19002:9000"
     environment:
       GOS3_ROOT_USER: minioadmin
       GOS3_ROOT_PASSWORD: minioadmin
@@ -122,8 +195,11 @@ services:
     depends_on:
       influxdb:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
     volumes:
-      - bench-btree-data:/data
+      - D:/.warehouse/db/.bench-btree-data:/data
+      - pg-socket:/var/run/postgresql
     deploy:
       resources:
         limits:
@@ -162,17 +238,21 @@ services:
       - -bucket
       - ${BENCH_BUCKET:-bench}
       - -count
-      - "${BENCH_COUNT:-50000}"
+      - "${BENCH_COUNT:-100000}"
       - -concurrency
       - "${BENCH_CONCURRENCY:-16}"
       - -duration
-      - "${BENCH_DURATION:-30s}"
-      - -min-size
-      - "${BENCH_MIN_SIZE:-1024}"
-      - -max-size
-      - "${BENCH_MAX_SIZE:-65536}"
+      - "${BENCH_DURATION:-120s}"
+      - -modtime-range
+      - "${BENCH_MODTIME_RANGE:-0}"
+      - -seed
+      - "${BENCH_SEED:-1}"
+      - -key-prefix
+      - "${BENCH_KEY_PREFIX:-}"
       - -phase
-      - "${BENCH_PHASE:-seed,put,query,delete}"
+      - "${BENCH_PHASE:-query}"
+      - -wait-drain
+      - "${BENCH_WAIT_DRAIN:-30m}"
     depends_on:
       gos3-lsm:
         condition: service_healthy
@@ -190,7 +270,7 @@ services:
           memory: 1G
     command:
       - -engine
-      - btree
+      - pg
       - -round
       - "${BENCH_ROUND:-r1}"
       - -endpoint
@@ -202,17 +282,21 @@ services:
       - -bucket
       - ${BENCH_BUCKET:-bench}
       - -count
-      - "${BENCH_COUNT:-50000}"
+      - "${BENCH_COUNT:-100000}"
       - -concurrency
       - "${BENCH_CONCURRENCY:-16}"
       - -duration
-      - "${BENCH_DURATION:-30s}"
-      - -min-size
-      - "${BENCH_MIN_SIZE:-1024}"
-      - -max-size
-      - "${BENCH_MAX_SIZE:-65536}"
+      - "${BENCH_DURATION:-120s}"
+      - -modtime-range
+      - "${BENCH_MODTIME_RANGE:-0}"
+      - -seed
+      - "${BENCH_SEED:-1}"
+      - -key-prefix
+      - "${BENCH_KEY_PREFIX:-}"
       - -phase
-      - "${BENCH_PHASE:-seed,put,query,delete}"
+      - "${BENCH_PHASE:-query}"
+      - -wait-drain
+      - "${BENCH_WAIT_DRAIN:-30m}"
     depends_on:
       gos3-btree:
         condition: service_healthy
@@ -221,3 +305,4 @@ volumes:
   influxdb-bench-data:
   bench-lsm-data:
   bench-btree-data:
+  pg-socket:

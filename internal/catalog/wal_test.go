@@ -2,6 +2,8 @@ package catalog
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -94,6 +96,70 @@ func TestWalTruncate(t *testing.T) {
 	for _, s := range got {
 		if s <= 4 {
 			t.Fatalf("truncate left seq %d", s)
+		}
+	}
+}
+
+// TestWalTruncateRemovesEmptyAndKeepsCurrent 验证：
+//  1. 异常退出遗留的 0 字节旧段会被 TruncateThrough 回收；
+//  2. 当前活动段即使 lastSeq <= maxSeq 也不会被删除。
+func TestWalTruncateRemovesEmptyAndKeepsCurrent(t *testing.T) {
+	dir := t.TempDir()
+	cfg := WalConfig{Dir: dir, SyncEvery: 1, SegDocs: 2}
+	w, err := NewWal(dir, 1, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for i := 1; i <= 5; i++ {
+		if err := w.AppendDurable(uint64(i), Event{Op: OpPut, Doc: Doc{Bucket: "b", Key: "k", VersionID: fmt.Sprintf("v%d", i)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	emptyPath := filepath.Join(dir, "wal-1-000099.wal")
+	if err := os.WriteFile(emptyPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	curNum := w.CurNum()
+	if err := w.TruncateThrough(100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(emptyPath); !os.IsNotExist(err) {
+		t.Fatalf("empty segment not removed: %v", err)
+	}
+	if _, err := os.Stat(w.segFileName(curNum)); err != nil {
+		t.Fatalf("current segment removed: %v", err)
+	}
+	var got []uint64
+	if err := w.Replay(func(seq uint64, op Op, doc *Doc) error {
+		got = append(got, seq)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != 5 {
+		t.Fatalf("replayed %v, want [5]", got)
+	}
+}
+
+// TestWalNewCleansEmptySegments 验证重启打开 WAL 时会清掉历史 0 字节空段。
+func TestWalNewCleansEmptySegments(t *testing.T) {
+	dir := t.TempDir()
+	cfg := WalConfig{Dir: dir, SyncEvery: 1}
+	for _, num := range []int{1, 3} {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("wal-1-%06d.wal", num)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := NewWal(dir, 1, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for _, num := range []int{1, 3} {
+		p := filepath.Join(dir, fmt.Sprintf("wal-1-%06d.wal", num))
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("empty segment %d not removed: %v", num, err)
 		}
 	}
 }

@@ -17,7 +17,7 @@ func snapshotPath(dir string, gen uint64) string {
 // writeSnapshotAtomic 把内存索引序列化为快照，原子写入（tmp + fsync + rename）。
 // 返回写入的文档数与快照的 maxSeq（= 当时的 appliedSeq）。
 func writeSnapshotAtomic(dir string, gen uint64, ix *memoryIndex) (docs int, maxSeq uint64, err error) {
-	var buf []byte
+	buf := make([]byte, 0, ix.Len()*128)
 	it := ix.primary.Seek(nil)
 	defer it.Release()
 	for it.Valid() {

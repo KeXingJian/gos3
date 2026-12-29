@@ -65,7 +65,7 @@ gos3 把「落盘的东西」分成 **5 大类**，分类依据是**丢了会不
 │   ├── MANIFEST                  # 目录唯一指针：gen / appliedSeq / 文件清单 / 对账游标
 │   ├── wal-<gen>-<num>.wal       # 预写日志段（组提交 fsync）
 │   ├── snap-<gen>.sst            # 索引快照
-│   └── sst-<gen>-<ks>-<seq>.sst   # LSM 引擎的不可变有序表
+│   └── sst-<gen>-l<level>-<ks>-<seq>.sst   # LSM 引擎的不可变有序表
 └── .tmp/                         # 两阶段写的临时文件（提交后 rename 掉）
 ```
 
@@ -417,11 +417,11 @@ text/plain
 **作用**：把内存索引整体序列化落盘，作为**重启恢复的起点**——恢复 = 读快照 + 重放快照之后的 WAL 段。
 尾部 crc 用于检测快照损坏；`docs` 与实际读到的记录数不一致会直接报错。
 
-### C1d. `.catalog/sst-<gen>-<ks>-<seq>.sst` —— LSM 不可变有序表（仅 LSM 引擎）
+### C1d. `.catalog/sst-<gen>-l<level>-<ks>-<seq>.sst` —— LSM 不可变有序表（仅 LSM 引擎）
 
 | 项 | 内容 |
 |---|---|
-| 路径 | `<catalog-dir>/sst-<gen>-<ks>-<seq>.sst`；compaction 后为 `sst-<gen>-l<level>-<ks>-<seq>.sst` |
+| 路径 | `<catalog-dir>/sst-<gen>-l<level>-<ks>-<seq>.sst` |
 | 写入者 | `internal/catalog/lsm_store.go:899,1093` `sstWriter.finish()` |
 | 读取者 | `openSSTable()` |
 | 格式 | `[记录区][布隆段][块索引][footer 49 字节]` |

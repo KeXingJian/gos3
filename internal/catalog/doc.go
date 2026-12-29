@@ -39,6 +39,14 @@ const (
 type Event struct {
 	Op  Op //操作类型
 	Doc Doc
+
+	// OldVersions 是该对象除本次版本外的旧版本号，由写路径从 sidecar 元数据
+	// 中取得。clearLatest 据此对每个旧版本做主键精确 Get（LSM 可用布隆过滤器
+	// 跳过不存在的键），避免每次 apply 都做范围 Seek。
+	// nil 表示未知（如 WAL 重放或旧事件），回退到按前缀扫描；非 nil 且为空
+	// 表示该对象没有旧版本，可直接跳过清理。
+	// 不用 omitempty：JSON 复制时需要区分 null 与 []。
+	OldVersions []string `json:"oldVersions"`
 }
 
 // encodeKeys 用 NUL 字节连接若干字段，每个字段后都带一个 NUL，便于前缀扫描。

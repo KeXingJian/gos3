@@ -85,6 +85,23 @@ func newOptions(opts []Option) options {
 	return o
 }
 
+// modTimeCtxKey 是 PutObject 上下文中覆盖 ModTime 的键（压测/管理接口用）。
+type modTimeCtxKey struct{}
+
+// WithModTime 让本次 PutObject 使用指定的修改时间，而不是服务端当前时间。
+// 仅管理端压测等内部路径使用；未设置时服务端仍取 time.Now()。
+func WithModTime(ctx context.Context, t time.Time) context.Context {
+	return context.WithValue(ctx, modTimeCtxKey{}, t)
+}
+
+func modTimeFromContext(ctx context.Context) (time.Time, bool) {
+	t, ok := ctx.Value(modTimeCtxKey{}).(time.Time)
+	if !ok || t.IsZero() {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
+}
+
 // NormalizeVersioning 把外部输入的版本控制状态归一化到内部常量。
 // 额外接受 Disabled/off/false 等写法，便于命令行直接使用。
 func NormalizeVersioning(s string) (string, error) {
@@ -157,6 +174,9 @@ type ListOptions struct {
 	Delimiter string
 	Marker    string
 	MaxKeys   int
+	// Offset 是跳页游标：跳过前 Offset 个列表项（对象与 common prefix 都计入），
+	// 与 Marker 互斥使用；供 UI 页码跳转在无法构造 marker 时定位目标页。
+	Offset int
 	// VersionIDMarker 与 Marker 配合使用：列出对象版本时，Marker 是 key 游标，
 	// VersionIDMarker 是同一 key 内的版本游标。两者都非空时，从该版本的下一个版本继续。
 	// 只给 Marker 时跳过整个 key（与 S3 的 key-marker 语义一致）。

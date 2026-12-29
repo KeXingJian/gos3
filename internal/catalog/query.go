@@ -57,6 +57,9 @@ type Filter struct {
 
 	Limit int
 	Token string
+	// Offset 是跳页游标（跳过前 Offset 条命中），与 Token 互斥使用；
+	// 仅用于 UI 页码跳转等需要任意定位的场景，不参与 token 指纹。
+	Offset int
 }
 
 // SearchResult 是一次查询的结果页。
@@ -133,6 +136,7 @@ func filterFingerprint(f Filter) string {
 	c := f
 	c.Limit = 0
 	c.Token = ""
+	c.Offset = 0
 	b, _ := json.Marshal(c)
 	h := fnv.New64a()
 	_, _ = h.Write(b)
@@ -147,6 +151,9 @@ func (f Filter) normalized() (Filter, error) {
 		return f, ErrInvalidFilter
 	}
 	if f.MinSizeSet && f.MaxSizeSet && f.MinSize > f.MaxSize {
+		return f, ErrInvalidFilter
+	}
+	if f.Offset < 0 {
 		return f, ErrInvalidFilter
 	}
 	switch {
@@ -252,6 +259,7 @@ func (ix *memoryIndex) search(f Filter, gen uint64) (SearchResult, error) {
 		// 直接流式收集 limit+1 条即可：既不需要物化全部命中，也不需要再排序。
 		// 这条快路径是有序结构（跳表 / B+ 树）真实能力的体现：Seek 一次定位，
 		// 之后顺序前进，扫够 limit+1 条就停。
+		skip := f.Offset
 		iter(func(d *Doc) bool {
 			res.Scanned++
 			if tokenPK != nil && pkCompare(d, tokenPK) <= 0 {
@@ -260,21 +268,66 @@ func (ix *memoryIndex) search(f Filter, gen uint64) (SearchResult, error) {
 			if !f.match(d) {
 				return true
 			}
+			if skip > 0 {
+				skip--
+				return true
+			}
 			res.Docs = append(res.Docs, cloneDoc(d))
 			return len(res.Docs) <= f.Limit
 		})
 		metrics.Observe("gos3_catalog", searchScanTags[scan], time.Since(start))
 	} else {
 		// 时间 / 大小分档索引只是「按时间序 / 按分档序」有序，与主键序不一致，
-		// 必须物化命中集后统一按主键排序，才能保证分页游标稳定。
-		matched := make([]queryDoc, 0)
+		// 必须按主键排序后才能保证分页游标稳定。
+		//
+		// 但索引命中可能非常密集（如 time_range 覆盖全量、size_range 覆盖大部分对象）：
+		// 把全部命中物化再排序是 O(N)，两套后端都会退化成秒级。这里先给二级索引
+		// 扫描设一个小预算：预算内扫完就排序返回；超预算说明命中很密集，改为按主键
+		// 顺序扫描并提前过滤，凑够 limit+1 条立即停（O(limit) 而非 O(N)）。
+		// 稀疏命中仍走索引，不会为了早停浪费全表扫描。
+		const unorderedScanBudgetMin = 256
+		budget := max(f.Limit*4, unorderedScanBudgetMin)
+		matched := make([]queryDoc, 0, min(budget, max(f.Limit, 16)))
+		aborted := false
+		offsetApplied := false
 		iter(func(d *Doc) bool {
+			if res.Scanned >= budget {
+				aborted = true
+				return false
+			}
 			res.Scanned++
 			if f.match(d) {
 				matched = append(matched, queryDoc{pk: docPK(d), doc: d})
 			}
 			return true
 		})
+		if aborted {
+			// 命中密集：放弃二级索引候选集，沿主键有序扫描并过滤。
+			// 主键扫描天然满足分页顺序，且凑够 limit+1 条即停。
+			matched = matched[:0]
+			prefix := keyPrefix(f.Bucket, f.Prefix)
+			startKey := prefix
+			if tokenPK != nil && bytes.Compare(tokenPK, startKey) > 0 {
+				startKey = tokenPK
+			}
+			skip := f.Offset
+			offsetApplied = true
+			scanPrimary(ix.primary, startKey, prefix)(func(d *Doc) bool {
+				res.Scanned++
+				if tokenPK != nil && pkCompare(d, tokenPK) <= 0 {
+					return true
+				}
+				if !f.match(d) {
+					return true
+				}
+				if skip > 0 {
+					skip--
+					return true
+				}
+				matched = append(matched, queryDoc{pk: docPK(d), doc: d})
+				return len(matched) <= f.Limit
+			})
+		}
 		scanCost := time.Since(start)
 		metrics.Observe("gos3_catalog", searchScanTags[scan], scanCost)
 
@@ -285,6 +338,12 @@ func (ix *memoryIndex) search(f Filter, gen uint64) (SearchResult, error) {
 			from = sort.Search(len(matched), func(i int) bool {
 				return bytes.Compare(matched[i].pk, tokenPK) > 0
 			})
+		}
+		if !offsetApplied {
+			from += f.Offset
+			if from > len(matched) {
+				from = len(matched)
+			}
 		}
 		for i := from; i < len(matched) && len(res.Docs) <= f.Limit; i++ {
 			res.Docs = append(res.Docs, cloneDoc(matched[i].doc))
@@ -315,23 +374,33 @@ func (ix *memoryIndex) candidates(f Filter, tok *pageToken) (scan string, iter f
 	if f.Bucket != "" {
 		if f.Key != "" {
 			prefix := primaryKey(f.Bucket, f.Key, "")
-			return "bucket", scanPrimary(ix.primary, prefix, prefix), true
+			start := prefix
+			if tok != nil {
+				tp := primaryKey(tok.Bucket, tok.Key, tok.VersionID)
+				if bytes.Compare(tp, start) > 0 {
+					start = tp
+				}
+			}
+			return "bucket", scanPrimary(ix.primary, start, prefix), true
 		}
 		// 1) user-meta 等值（仅白名单 key 有索引）
 		for _, k := range sortedKeys(f.Meta) {
 			if ix.cfg.allowMeta(k) {
-				return "index", scanPrefix(ix.metaIx, encodeKeys(f.Bucket, k, f.Meta[k])), true
+				prefix := encodeKeys(f.Bucket, k, f.Meta[k])
+				return "index", scanIndexPrefix(ix.metaIx, prefix, tok), true
 			}
 		}
 		// 2) tag 等值（仅白名单 key 有索引）
 		for _, k := range sortedKeys(f.Tag) {
 			if ix.cfg.allowTag(k) {
-				return "index", scanPrefix(ix.tagIx, encodeKeys(f.Bucket, k, f.Tag[k])), true
+				prefix := encodeKeys(f.Bucket, k, f.Tag[k])
+				return "index", scanIndexPrefix(ix.tagIx, prefix, tok), true
 			}
 		}
 		// 3) contentType
 		if f.ContentType != "" {
-			return "index", scanPrefix(ix.ct, encodeKeys(f.Bucket, f.ContentType)), true
+			prefix := encodeKeys(f.Bucket, f.ContentType)
+			return "index", scanIndexPrefix(ix.ct, prefix, tok), true
 		}
 		// 4) 时间范围（time 索引按时间有序，可提前结束）
 		if (!f.After.IsZero() || !f.Before.IsZero()) &&
@@ -402,6 +471,21 @@ func (ix *memoryIndex) candidates(f Filter, tok *pageToken) (scan string, iter f
 		start = primaryKey(tok.Bucket, tok.Key, tok.VersionID)
 	}
 	return "full", scanPrimary(ix.primary, start, nil), true
+}
+
+// scanIndexPrefix 在二级索引前缀内扫描；带分页 token 时直接从 token 文档在该索引
+// 中的键位置续扫，避免每翻一页都从头扫描并跳过之前页的所有条目。
+func scanIndexPrefix(m ksHandle, prefix []byte, tok *pageToken) func(func(*Doc) bool) {
+	if tok == nil {
+		return scanPrefix(m, prefix)
+	}
+	resume := make([]byte, 0, len(prefix)+len(tok.Key)+len(tok.VersionID)+2)
+	resume = append(resume, prefix...)
+	resume = append(resume, tok.Key...)
+	resume = append(resume, 0)
+	resume = append(resume, tok.VersionID...)
+	resume = append(resume, 0)
+	return scanPrimary(m, resume, prefix)
 }
 
 func scanPrefix(m ksHandle, prefix []byte) func(func(*Doc) bool) {
@@ -543,6 +627,7 @@ func (ix *memoryIndex) stats(opts StatsOptions, gen uint64) (StatsResult, error)
 		g.Count++
 		g.TotalSize += d.Size
 	}
+	res.Groups = make([]StatsGroup, 0, len(groups))
 	for _, g := range groups {
 		res.Groups = append(res.Groups, *g)
 	}

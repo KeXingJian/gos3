@@ -44,6 +44,7 @@ type CatalogService interface {
 	Search(catalog.Filter) (catalog.SearchResult, error)
 	Stats(catalog.StatsOptions) (catalog.StatsResult, error)
 	Status() catalog.Status
+	ApplyStatus() catalog.ApplyStatus
 	Rebuild() error
 	// List 从内存索引列出对象（管理端 bucket 浏览用），语义对齐 store.ListObjects。
 	List(bucket string, opts store.ListOptions) store.ListObjectsResult
@@ -127,7 +128,7 @@ func (h *Handler) ListBuckets(w http.ResponseWriter, r *http.Request) {
 		h.writeStoreError(w, r, err)
 		return
 	}
-	out := listAllMyBucketsResult{Xmlns: s3Namespace, Owner: h.owner()}
+	out := listAllMyBucketsResult{Xmlns: s3Namespace, Owner: h.owner(), Buckets: make([]bucketEntry, 0, len(buckets))}
 	for _, b := range buckets {
 		out.Buckets = append(out.Buckets, bucketEntry{
 			Name:         b.Name,
@@ -255,6 +256,8 @@ func (h *Handler) ListObjects(w http.ResponseWriter, r *http.Request, bucket str
 		Marker:            q.Get("marker"),
 		ContinuationToken: contToken,
 		StartAfter:        q.Get("start-after"),
+		Contents:          make([]objectEntry, 0, len(res.Objects)),
+		CommonPrefixes:    make([]commonPrefix, 0, len(res.CommonPrefixes)),
 	}
 	for _, o := range res.Objects {
 		out.Contents = append(out.Contents, objectEntry{
@@ -428,7 +431,11 @@ func (h *Handler) DeleteObjects(w http.ResponseWriter, r *http.Request, bucket s
 		specs = append(specs, store.ObjectToDelete{Object: o.Key, VersionID: o.VersionID})
 	}
 	errs := h.Store.DeleteObjects(r.Context(), bucket, specs)
-	out := deleteResult{Xmlns: s3Namespace}
+	out := deleteResult{
+		Xmlns:   s3Namespace,
+		Errors:  make([]deleteError, 0, len(specs)),
+		Deleted: make([]deletedObject, 0, len(specs)),
+	}
 	for i, spec := range specs {
 		if errs != nil && i < len(errs) && errs[i] != nil {
 			out.Errors = append(out.Errors, deleteError{Key: spec.Object, Code: "InternalError", Message: errs[i].Error()})
@@ -500,6 +507,7 @@ func (h *Handler) ListParts(w http.ResponseWriter, r *http.Request, bucket, obje
 		Owner:        h.owner(),
 		StorageClass: "STANDARD",
 		MaxParts:     1000,
+		Parts:        make([]partXML, 0, len(parts)),
 	}
 	for _, p := range parts {
 		out.Parts = append(out.Parts, partXML{
@@ -577,6 +585,7 @@ func (h *Handler) ListMultipartUploads(w http.ResponseWriter, r *http.Request, b
 		Bucket:     bucket,
 		Prefix:     r.URL.Query().Get("prefix"),
 		MaxUploads: 1000,
+		Uploads:    make([]uploadXML, 0, len(uploads)),
 	}
 	for _, u := range uploads {
 		out.Uploads = append(out.Uploads, uploadXML{
@@ -635,6 +644,9 @@ func (h *Handler) ListObjectVersions(w http.ResponseWriter, r *http.Request, buc
 		IsTruncated:         res.IsTruncated,
 		NextKeyMarker:       res.NextKeyMarker,
 		NextVersionIDMarker: res.NextVersionIDMarker,
+		DeleteMarkers:       make([]deleteMarkerEntry, 0, len(res.Versions)),
+		Versions:            make([]versionEntry, 0, len(res.Versions)),
+		CommonPrefixes:      make([]commonPrefix, 0, len(res.CommonPrefixes)),
 	}
 	for _, v := range res.Versions {
 		if v.DeleteMarker {

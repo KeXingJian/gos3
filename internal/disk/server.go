@@ -158,7 +158,7 @@ func (s *Server) ListDir(ctx context.Context, req *FileRequest) (*DirResponse, e
 	if err != nil {
 		return nil, toStatus(err)
 	}
-	resp := &DirResponse{}
+	resp := &DirResponse{Entries: make([]*DirEntry, 0, len(entries))}
 	for _, e := range entries {
 		resp.Entries = append(resp.Entries, &DirEntry{Name: e.Name, IsDir: e.IsDir})
 	}

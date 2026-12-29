@@ -172,7 +172,11 @@
   .table-scroll::-webkit-scrollbar-corner{background:transparent}
   .table-scroll{scrollbar-width:thin;scrollbar-color:#c9ced6 transparent}
   /* 分页条：固定在卡片底部，与列表滚动区之间用一条分隔线区分 */
-  .obj-pager{flex:0 0 auto;margin-top:12px;padding-top:12px;border-top:1px solid var(--border);flex-wrap:nowrap}
+  .obj-pager{flex:0 0 auto;margin-top:12px;padding-top:12px;border-top:1px solid var(--border);flex-wrap:wrap;row-gap:8px}
+  .pager-nav{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
+  .pager-btn{min-width:30px;padding:0 8px}
+  .pager-btn.active{background:var(--primary-soft);color:var(--primary);border-color:transparent}
+  .pager-ellipsis{padding:0 2px}
   /* 对象表列宽用百分比：随容器宽度自适应，窄屏也不会超出。
      Key 列 auto 吃掉剩余空间，其余列按占比固定。 */
   .col-key{width:auto}
@@ -353,8 +357,8 @@
                   <label class="field" style="flex:1"><span>修改时间截止</span><input id="catBefore" type="datetime-local"></label>
                 </div>
                 <div class="row">
-                  <label class="field" style="flex:1"><span>User metadata</span><input id="catMeta" placeholder="alice"></label>
-                  <label class="field" style="flex:1"><span>Object tag</span><input id="catTag" placeholder="prod"></label>
+                  <label class="field" style="flex:1"><span>User metadata</span><input id="catMeta" placeholder="owner=alice"></label>
+                  <label class="field" style="flex:1"><span>Object tag</span><input id="catTag" placeholder="env=prod"></label>
                 </div>
                 <div class="row">
                   <label class="chk"><input id="catVersions" type="checkbox"><span>包含历史版本</span></label>
@@ -363,7 +367,7 @@
                 <div class="row" style="margin-top:2px">
                   <button class="btn sm" onclick="searchObjects(true)">搜索</button>
                   <button class="ghost sm" onclick="resetFilters()">清除</button>
-                  <button class="ghost sm" data-admin-only onclick="reindexCatalog()">Reindex</button>
+<!--                  <button class="ghost sm" data-admin-only onclick="reindexCatalog()">Reindex</button>-->
                 </div>
                 <div id="catalogScan" class="muted" style="font-size:12px;margin-top:8px"></div>
                 <div id="catalogStatus" class="muted" style="font-size:12px;margin-top:4px"></div>
@@ -398,16 +402,16 @@
               <!-- 分页条：固定在卡片底部（flex 布局下 flex:0 0 auto），上方列表区独立滚动 -->
               <div class="row obj-pager">
                 <span id="objectPageInfo" class="muted"></span>
+                <span id="objPagerNav" class="pager-nav"></span>
                 <span class="spacer"></span>
-                <select id="objLimit" style="width:92px" onchange="loadObjects(true)">
+                <input id="objJumpPage" type="number" min="1" step="1" placeholder="页码" style="width:72px" onkeydown="if(event.key==='Enter'){event.preventDefault();jumpToPage()}">
+                <button class="ghost sm" onclick="jumpToPage()">跳转</button>
+                <select id="objLimit" style="width:92px" onchange="onObjLimitChange()">
                   <option value="50">50 / 页</option>
                   <option value="100" selected>100 / 页</option>
                   <option value="200">200 / 页</option>
                   <option value="500">500 / 页</option>
                 </select>
-                <button id="objPrev" class="ghost sm" style="display:none" onclick="loadObjectsPrev()">上一页</button>
-                <button id="objNext" class="ghost sm" style="display:none" onclick="loadObjectsNext()">下一页</button>
-                <button id="catalogMore" class="ghost sm" style="display:none" onclick="searchObjects(false)">搜索下一页</button>
               </div>
             </div>
           </div>
@@ -590,16 +594,19 @@ let currentShareKey = null;
 let currentShareVersion = '';
 let currentShareBucket = null;
 let statusTimer = null;
+let tableMode = 'browse'; // browse | search
 let objPage = 0;
-let objMarkers = [''];
+// 浏览列表游标缓存：page -> {marker, versionMarker}；未缓存的目标页改用 offset 跳页。
+let objCursors = new Map([[0, { marker: '', versionMarker: '' }]]);
 let objNextMarker = '';
-// 版本列表翻页时的 key 内版本游标（与 objMarkers 一一对应）。
-let objVersionMarkers = [''];
 let objNextVersionMarker = '';
 
 const TITLES = { buckets:['Buckets','对象浏览 · 元数据筛选'], users:['Users','Identity & access keys'], policies:['Policies','IAM policy documents'] };
 let catalogNextToken = '';
 let catalogLastQuery = null;
+let searchPage = 0;
+let searchTokens = new Map([[0, '']]);
+let searchTruncated = false;
 
 // 桶列表 / 元数据筛选 两个子路由；URL 形如 /ui/#/buckets/meta，便于直接分享定位。
 const SUB_ROUTES = ['list', 'meta'];
@@ -668,6 +675,9 @@ function onCatBucketChange() {
   // 切换检索桶后重新走一次查询，旧的翻页 token 已失效。
   catalogNextToken = '';
   catalogLastQuery = null;
+  searchPage = 0;
+  searchTokens = new Map([[0, '']]);
+  searchTruncated = false;
   if (subRoute === 'meta' && isRoot) searchObjects(true);
 }
 
@@ -906,29 +916,95 @@ function objLimit() {
 }
 
 function updateObjectPager(count, truncated) {
-  document.getElementById('objPrev').style.display = objPage > 0 ? '' : 'none';
-  document.getElementById('objNext').style.display = truncated ? '' : 'none';
-  document.getElementById('objectPageInfo').textContent = '第 ' + (objPage + 1) + ' 页 · ' + count + ' 条';
+  const page = tableMode === 'search' ? searchPage : objPage;
+  document.getElementById('objectPageInfo').textContent = '第 ' + (page + 1) + ' 页 · 本页 ' + count + ' 条';
+  renderPager(page, truncated);
 }
 
-async function loadObjects(reset) {
+// renderPager 渲染紧凑分页条：固定窗口 ±2 页 + 首页/省略号 + 上/下一页；
+// 完全不依赖总页数，跳任意页由底部页码输入框完成，页数上万也不会渲染大量按钮。
+function renderPager(page, truncated) {
+  const nav = document.getElementById('objPagerNav');
+  if (!nav) return;
+  nav.innerHTML = '';
+  const add = (label, target, opts = {}) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'sm pager-btn ' + (opts.active ? 'btn' : 'ghost');
+    b.textContent = label;
+    if (opts.title) b.title = opts.title;
+    if (opts.disabled) b.disabled = true;
+    else b.onclick = () => goToTablePage(target);
+    nav.appendChild(b);
+  };
+  const ellipsis = () => {
+    const sp = document.createElement('span');
+    sp.className = 'muted pager-ellipsis';
+    sp.textContent = '…';
+    nav.appendChild(sp);
+  };
+  add('首页', 0, { disabled: page <= 0 });
+  add('上一页', page - 1, { disabled: page <= 0 });
+  const start = Math.max(0, page - 2);
+  const end = page + (truncated ? 1 : 0); // 只保证下一页存在，避免渲染不确定的空页
+  if (start > 0) {
+    add('1', 0, { active: page === 0 });
+    if (start > 1) ellipsis();
+  }
+  for (let p = start; p <= end; p++) add(String(p + 1), p, { active: p === page });
+  if (truncated) ellipsis();
+  add('下一页', page + 1, { disabled: !truncated });
+}
+
+function goToTablePage(page) {
+  if (page < 0) return;
+  if (tableMode === 'search') searchObjects(false, page);
+  else loadObjects(false, page);
+}
+
+function jumpToPage() {
+  const el = document.getElementById('objJumpPage');
+  const n = parseInt(el.value, 10);
+  if (!isFinite(n) || n < 1) { setStatus('请输入大于 0 的页码', 'err'); return; }
+  el.value = '';
+  goToTablePage(n - 1);
+}
+
+function onObjLimitChange() {
+  if (tableMode === 'search' && catalogLastQuery) searchObjects(true);
+  else loadObjects(true);
+}
+
+async function loadObjects(reset, targetPage) {
   if (!currentBucket) return;
-  if (reset !== false) { objPage = 0; objMarkers = ['']; objNextMarker = ''; objVersionMarkers = ['']; objNextVersionMarker = ''; }
-  // 浏览模式：隐藏元数据搜索的分页与扫描信息
-  document.getElementById('catalogMore').style.display = 'none';
+  tableMode = 'browse';
+  if (reset !== false) {
+    objPage = 0;
+    objCursors = new Map([[0, { marker: '', versionMarker: '' }]]);
+    objNextMarker = '';
+    objNextVersionMarker = '';
+  }
+  if (typeof targetPage === 'number') objPage = Math.max(0, targetPage);
   document.getElementById('catalogScan').textContent = '';
   const p = document.getElementById('objPrefix').value;
   const d = "/";
-  const marker = objMarkers[objPage] || '';
-  // 勾选「历史版本」时走版本列表接口，一次看到同一 key 的所有版本。
+  const limit = objLimit();
   const allVersions = document.getElementById('objVersions').checked;
+  const cursor = objCursors.get(objPage);
+  const useOffset = !cursor;
+  let url = '/gos3/admin/buckets/' + encodeURIComponent(currentBucket) +
+    '/objects?prefix=' + encodeURIComponent(p) + '&delimiter=' + encodeURIComponent(d) +
+    '&limit=' + encodeURIComponent(limit);
+  if (useOffset) {
+    url += '&offset=' + encodeURIComponent(objPage * limit);
+  } else {
+    url += '&marker=' + encodeURIComponent(cursor.marker || '');
+    // 版本翻页要同时带 key 游标与 key 内版本游标，否则同一 key 的其余版本会被跳过。
+    if (allVersions && cursor.versionMarker) url += '&versionIdMarker=' + encodeURIComponent(cursor.versionMarker);
+  }
+  if (allVersions) url += '&versions=true';
   try {
-    const res = await api('GET', '/gos3/admin/buckets/' + encodeURIComponent(currentBucket) +
-      '/objects?prefix=' + encodeURIComponent(p) + '&delimiter=' + encodeURIComponent(d) +
-      '&marker=' + encodeURIComponent(marker) + '&limit=' + encodeURIComponent(objLimit()) +
-      // 版本翻页要同时带 key 游标与 key 内版本游标，否则同一 key 的其余版本会被跳过。
-      (allVersions && objVersionMarkers[objPage] ? '&versionIdMarker=' + encodeURIComponent(objVersionMarkers[objPage]) : '') +
-      (allVersions ? '&versions=true' : ''));
+    const res = await api('GET', url);
     const tb = document.getElementById('objectRows');
     tb.innerHTML = '';
     // 浏览模式：折叠重复的 Bucket 列，把空间让给 Key。
@@ -947,6 +1023,9 @@ async function loadObjects(reset) {
     objects.forEach(o => tb.appendChild(objectRow(o.key, o.size, o.tags, o.modified, o.versionId, o.isLatest, o.deleteMarker)));
     objNextMarker = res.nextMarker || '';
     objNextVersionMarker = res.nextVersionIdMarker || '';
+    if (res.isTruncated && objNextMarker) {
+      objCursors.set(objPage + 1, { marker: objNextMarker, versionMarker: objNextVersionMarker || '' });
+    }
     updateObjectPager(prefixes.length + objects.length, !!res.isTruncated);
   } catch (e) { setStatus(String(e.message || e), 'err'); }
 }
@@ -1012,17 +1091,12 @@ function shortVersion(v) {
 
 function loadObjectsNext() {
   if (!objNextMarker) return;
-  objPage++;
-  objMarkers[objPage] = objNextMarker;
-  // 版本游标要跟着页码一起记，否则翻页会漏掉同一 key 的中间版本。
-  objVersionMarkers[objPage] = objNextVersionMarker || '';
-  loadObjects(false);
+  goToTablePage(objPage + 1);
 }
 
 function loadObjectsPrev() {
   if (objPage <= 0) return;
-  objPage--;
-  loadObjects(false);
+  goToTablePage(objPage - 1);
 }
 
 async function uploadFiles() {
@@ -1362,34 +1436,62 @@ function catalogSearchParams() {
   if (document.getElementById('catDeleteMarkers').checked) p.set('deleteMarkers','true');
   catalogMetaQuery(document.getElementById('catMeta').value,'meta.',p);
   catalogMetaQuery(document.getElementById('catTag').value,'tag.',p);
-  p.set('limit','100');
+  p.set('limit', String(objLimit()));
   return p;
 }
 
-async function searchObjects(first) {
+async function searchObjects(first, targetPage) {
   if (!isRoot) return;
+  tableMode = 'search';
   try {
-    if (first) { catalogNextToken = ''; catalogLastQuery = catalogSearchParams(); }
+    if (first) {
+      const q = catalogSearchParams();
+      searchPage = 0;
+      searchTokens = new Map([[0, '']]);
+      searchTruncated = false;
+      catalogNextToken = '';
+      catalogLastQuery = q;
+    }
     if (!catalogLastQuery) catalogLastQuery = catalogSearchParams();
+    if (typeof targetPage === 'number') searchPage = Math.max(0, targetPage);
+    else if (!first) {
+      if (!searchTruncated) return;
+      searchPage++;
+    }
+    const limit = objLimit();
+    catalogLastQuery.set('limit', String(limit));
     const params = new URLSearchParams(catalogLastQuery);
-    if (catalogNextToken) params.set('token', catalogNextToken);
+    params.delete('token');
+    params.delete('offset');
+    const token = searchTokens.get(searchPage);
+    if (token !== undefined) {
+      if (token) params.set('token', token);
+    } else {
+      params.set('offset', String(searchPage * limit));
+    }
     const res = await api('GET', '/gos3/admin/catalog/search?' + params.toString());
     const tb = document.getElementById('objectRows');
+    tb.innerHTML = '';
     // 跨桶检索：Bucket 列显示来源桶，不能折叠。
     setObjectTableMode('search');
-    if (first) {
-      tb.innerHTML = '';
-      if (!(res.docs || []).length) tb.innerHTML = '<tr><td colspan="7" class="empty">没有匹配对象</td></tr>';
-    }
-    (res.docs || []).forEach(d => tb.appendChild(objectRow(d.key, d.size, d.tags, d.modTime, d.versionId, d.isLatest, d.deleteMarker, d.bucket)));
+    const docs = res.docs || [];
+    if (!docs.length) tb.innerHTML = '<tr><td colspan="7" class="empty">没有匹配对象</td></tr>';
+    docs.forEach(d => tb.appendChild(objectRow(d.key, d.size, d.tags, d.modTime, d.versionId, d.isLatest, d.deleteMarker, d.bucket)));
+    searchTruncated = !!res.truncated;
     catalogNextToken = res.nextToken || '';
-    document.getElementById('catalogMore').style.display = catalogNextToken ? '' : 'none';
-    document.getElementById('catalogScan').textContent = '扫描模式：' + (res.scan || 'n/a') + ' · 扫描 ' + res.scanned + ' 条';
-    // 搜索模式：隐藏浏览分页
-    document.getElementById('objPrev').style.display = 'none';
-    document.getElementById('objNext').style.display = 'none';
-    document.getElementById('objectPageInfo').textContent = '';
-  } catch (e) { setStatus(String(e.message || e), 'err'); }
+    if (res.nextToken) searchTokens.set(searchPage + 1, res.nextToken);
+    else searchTokens.delete(searchPage + 1);
+    let scanText = '扫描模式：' + (res.scan || 'n/a') + ' · 已扫描 ' + res.scanned + ' 条';
+    if (res.truncated && res.scanned <= limit + 1) scanText += '（凑满本页即早停，非总命中数）';
+    if (res.scan !== 'index' && (document.getElementById('catMeta').value.trim() || document.getElementById('catTag').value.trim())) {
+      scanText += '（元数据/tag 未命中二级索引，已回退桶扫描；需启动时配置 -catalog-meta-whitelist / -catalog-tag-whitelist）';
+    }
+    document.getElementById('catalogScan').textContent = scanText;
+    updateObjectPager(docs.length, searchTruncated);
+  } catch (e) {
+    document.getElementById('catalogScan').textContent = '查询失败：' + String(e.message || e);
+    setStatus(String(e.message || e), 'err');
+  }
 }
 
 function resetFilters() {
@@ -1399,8 +1501,8 @@ function resetFilters() {
   document.getElementById('catVersions').checked = false; document.getElementById('catDeleteMarkers').checked = false;
   document.getElementById('objVersions').checked = false;
   catalogNextToken = ''; catalogLastQuery = null;
+  searchPage = 0; searchTokens = new Map([[0, '']]); searchTruncated = false;
   document.getElementById('catalogScan').textContent = '';
-  document.getElementById('catalogMore').style.display = 'none';
   // 清除后回到桶列表视图，避免停留在空结果的检索态。
   if (subRoute === 'meta') subroute(SUB_DEFAULT);
   loadObjects(); // 回到浏览模式
